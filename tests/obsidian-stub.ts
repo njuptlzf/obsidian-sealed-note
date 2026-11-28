@@ -43,6 +43,21 @@ export interface Harness {
 }
 
 /**
+ * Mutable so tests can flip the desktop path of the offline-tool opener.
+ * Headless defaults to NOT the desktop Electron app, so openOfflineTool()
+ * falls back to the path Notice instead of calling a nonexistent shell.
+ */
+export const Platform = {
+  isDesktop: true,
+  isDesktopApp: false,
+  isMobile: false,
+  isMobileApp: false,
+  isIosApp: false,
+  isAndroidApp: false,
+  isPhone: false,
+};
+
+/**
  * The exported classes must record into the harness created for the current
  * test, not the one that happened to exist at module load time. A module level
  * pointer set by buildHarness() keeps the classes stateless.
@@ -566,7 +581,7 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     showAtPosition() {}
   }
 
-  const obsidian = {
+    const obsidian = {
     Plugin,
     Modal,
     Setting,
@@ -579,6 +594,7 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     TFolder,
     Notice,
     Menu,
+    Platform,
     normalizePath: (p: string) => p.replace(/\\/g, "/").replace(/\/+/g, "/"),
     setIcon: () => undefined,
     parseYaml: () => ({}),

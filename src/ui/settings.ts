@@ -1,12 +1,16 @@
 /** Settings tab. Also the place where keyring state is made visible. */
 
-import { App, Modal, Notice, PluginSettingTab, Setting, requireApiVersion } from "obsidian";
+import { App, Modal, Notice, Platform, PluginSettingTab, Setting, normalizePath, requireApiVersion } from "obsidian";
 import type SealedNotePlugin from "../main";
 import { describeGuardWait, guardRemainingMs, SLOT_PASSWORD } from "../core/keyring";
 import { describeError } from "../util/errors";
 import { t, LANGUAGE_OPTIONS } from "../i18n";
 import type { Language } from "../i18n";
 import type { LockPolicy } from "../settings";
+import type { ElectronShell } from "../util/internal-types";
+
+/** Electron's require exists only in the desktop app, behind a Platform guard. */
+declare const require: ((id: "electron") => { shell: ElectronShell }) | undefined;
 
 /** i18n keys of the private-block quick guide, in render order. */
 const BLOCK_HELP_KEYS = [
@@ -311,6 +315,34 @@ export class SealedNoteSettingTab extends PluginSettingTab {
 
   /* ---------------- advanced ---------------- */
 
+  /**
+   * Open the offline decrypt tool with the OS default handler (desktop), or
+   * reveal it in the file manager. `require("electron")` is only reached
+   * behind the Platform.isDesktopApp guard - the mobile runtime has no
+   * Electron and no file manager, so it falls back to the path Notice.
+   */
+  private openOfflineTool(reveal: boolean): void {
+    const dir = normalizePath(`${this.plugin.manifest.dir ?? ""}`);
+    const base = (this.app.vault.adapter as { getBasePath?(): string }).getBasePath?.() ?? "";
+    const toolPath = base ? normalizePath(`${base}/${dir}/tools/decrypt.html`) : `${dir}/tools/decrypt.html`;
+    if (Platform.isDesktopApp && typeof require === "function") {
+      try {
+        const shell = require("electron").shell;
+        if (reveal) {
+          shell.showItemInFolder(toolPath);
+          return;
+        }
+        void shell.openPath(toolPath).then((err: string) => {
+          if (err) new Notice(`${t("settings.offlineOpenFailed")}\n${toolPath}`, 10000);
+        });
+        return;
+      } catch {
+        /* no Electron shell: fall through to the path notice */
+      }
+    }
+    new Notice(t("settings.infoBody"), 8000);
+  }
+
   private renderAdvanced(parent: HTMLElement): void {
     new Setting(parent).setName(t("settings.sectionAdvanced")).setHeading();
 
@@ -318,9 +350,10 @@ export class SealedNoteSettingTab extends PluginSettingTab {
       .setName(t("settings.offlineName"))
       .setDesc(t("settings.offlineDesc2"))
       .addButton((btn) =>
-        btn.setButtonText(t("settings.info")).onClick(() => {
-          new Notice(t("settings.infoBody"), 8000);
-        }),
+        btn.setButtonText(t("settings.offlineOpen")).onClick(() => this.openOfflineTool(false)),
+      )
+      .addButton((btn) =>
+        btn.setButtonText(t("settings.offlineOpenFolder")).onClick(() => this.openOfflineTool(true)),
       );
 
     new Setting(parent)

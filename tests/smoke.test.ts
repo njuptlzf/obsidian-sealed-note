@@ -3187,3 +3187,16 @@ test("settings: a lost keyring with backups shows the rebuild action on the unin
   assert.ok(rebuild, "the rebuild row appears even without a keyring");
   plugin.onunload();
 });
+
+test("offline tool falls back to a path notice when there is no desktop shell", async () => {
+  const { plugin, harness } = await boot();
+  const { SealedNoteSettingTab } = await import("../src/ui/settings");
+  const { t, setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const tab = new SealedNoteSettingTab(harness.app, plugin);
+  const before = harness.notices.length;
+  (tab as any).openOfflineTool(false);
+  assert.ok(harness.notices.length > before, "a notice fired");
+  assert.equal(harness.notices[harness.notices.length - 1], t("settings.infoBody"), "path notice shown");
+  plugin.onunload();
+});
