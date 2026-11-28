@@ -83,6 +83,15 @@ export default class SealedNotePlugin extends Plugin {
   private vaultIdentifier = "";
   /** initial keyring, held in memory until the first note can carry it */
   private pendingKeyring: KeyringData | null = null;
+  /**
+   * Boot scan found sealed backups but no live key source: this vault's
+   * keyring is missing while old ciphertext still exists (see
+   * SealedNoteStore.hasSealedBackups). Until it is rebuilt, every attempt to
+   * set up a fresh keyring is gated by a warning modal.
+   */
+  private lostKeyring = false;
+  /** the loss warning was acknowledged for this session (per run, not saved) */
+  private lostKeyringAcked = false;
   /** note being created + opened by newSealedNote; file-open hook must skip it */
   private creatingNotePath: string | null = null;
   private statusBarEl: HTMLElement | null = null;
@@ -186,6 +195,10 @@ export default class SealedNotePlugin extends Plugin {
       return null;
     });
     if (existing) this.vaultIdentifier = existing.vaultId;
+    // A vault with sealed backups but no live key source lost its keyring:
+    // warn at boot and gate any fresh setup until it is rebuilt, so a new
+    // key is never silently minted over ciphertext the user still owns.
+    void this.guard(() => this.detectLostKeyring());
 
     // Locked notes are ordinary Markdown files whose body holds the envelope.
     // There is no custom view: opening one shows the ciphertext in the native
@@ -410,7 +423,53 @@ export default class SealedNotePlugin extends Plugin {
   /* first run                                                           */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Boot check: sealed backups exist, but no live note carries a key copy.
+   * The keyring went missing (notes revealed/deleted/renamed out from under
+   * the registry) - the state where a fresh setup would strand the old
+   * ciphertext. Flag it; runSetup() asks before minting a new key.
+   */
+  private async detectLostKeyring(): Promise<void> {
+    if (await this.hasKeyring()) return;
+    if (!(await this.notes.hasSealedBackups())) return;
+    this.lostKeyring = true;
+    this.log.warn("keyring_lost_backups_found", {});
+    new Notice(t("guard.lostBootNotice"), 15000);
+  }
+
+  /**
+   * Gate in front of the setup wizard. Returns false (abort) unless there is
+   * no loss flag or the user explicitly confirmed continuing. Acknowledged
+   * once per session so the modal appears at most twice; later attempts get
+   * a Notice reminder instead of another modal.
+   */
+  private async confirmFreshKeyring(): Promise<boolean> {
+    if (!this.lostKeyring) return true;
+    if (this.lostKeyringAcked) {
+      new Notice(t("guard.lostAckNotice"), 10000);
+      return true;
+    }
+    const ok = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: t("guard.lostTitle"),
+          body: t("guard.lostBody"),
+          confirmText: t("guard.lostOk"),
+          danger: true,
+        },
+        resolve,
+      ).open();
+    });
+    if (!ok) return false;
+    this.lostKeyringAcked = true;
+    return true;
+  }
+
   private async runSetup(): Promise<Uint8Array | null> {
+    // A vault whose old keyring is missing must never reach the wizard
+    // silently: the new key would lock out every existing ciphertext.
+    if (!(await this.confirmFreshKeyring())) return null;
     // First ask HOW the user wants to unlock. Previously this wizard demanded a
     // master password unconditionally, which contradicted the promise that TOTP
     // can be used alone.
@@ -2133,6 +2192,9 @@ export default class SealedNotePlugin extends Plugin {
       12000,
     );
     this.log.info("keyring_rebuilt", { source: result.source, slot: result.slot });
+    // The vault has a key source again: the loss state is resolved.
+    this.lostKeyring = false;
+    this.lostKeyringAcked = false;
   }
 
   /**

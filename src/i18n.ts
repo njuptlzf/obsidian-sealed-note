@@ -220,7 +220,17 @@ const en: Record<string, string> = {
   "settings.status": "Key status",
   "settings.language": "Language",
   "settings.languageDesc": "Interface language",
-  "settings.noKey": "No master password yet. The setup wizard runs when you create your first private note.",
+  // Keyring-loss guard: the boot scan found ciphertext backups but no live
+  // note carries the key copy (sealed-note-store / main.ts guardLostKeyring).
+  "guard.lostTitle": "Your encrypted notes look lost",
+  "guard.lostBody":
+    "The plugin found encrypted backup copies of your private notes, but no note in this vault still carries the key. Until the keyring is rebuilt from one of those copies, any new encrypted note or private block would be written under a brand-NEW key, and the old notes could never be decrypted again.\n\nCancel, then use \"Rebuild keyring from note\" in settings - the offline decrypt tool cannot rebuild the in-vault keyring, so do it here. Do not keep writing private content until this is resolved.",
+  "guard.lostOk": "I understand - continue anyway",
+  "guard.lostBootNotice":
+    "Sealed backups were found but this vault carries no key copy: the keyring is missing. Use \"Rebuild keyring from note\" in settings BEFORE creating new private content - a fresh key would strand the old notes.",
+  "guard.lostAckNotice":
+    "Acknowledged for this session. Every new private note or encrypted block will remind you until the keyring is rebuilt.",
+  "settings.noKey": "No decryption mode configured yet. The setup wizard runs when you create your first private note or encrypted block.",
   "settings.setupNow": "Set up now",
   "settings.password": "Master password",
   "settings.recovery": "Recovery key",
@@ -281,7 +291,7 @@ const en: Record<string, string> = {
   "settings.lockAllDesc": "Immediately clear every key from memory.",
 
   // ---- misc / errors ----
-  "error.notInit": "No master password yet. Complete setup first",
+  "error.notInit": "No decryption mode configured yet. Complete setup first",
   "error.badEnvelope": "Not a valid encrypted note, or damaged by another tool",
   "error.keyringMissing": "Keyring not found",
   "error.wrongSecret": "Incorrect key",
@@ -594,7 +604,16 @@ const zh: Record<string, string> = {
   "settings.status": "密钥状态",
   "settings.language": "界面语言",
   "settings.languageDesc": "选择插件界面的显示语言",
-  "settings.noKey": "还没有设置主密码。创建第一篇隐私笔记时会引导你完成设置。",
+  // Keyring-loss guard: mirror of the English guard.* keys above.
+  "guard.lostTitle": "你的加密笔记可能已丢失密钥",
+  "guard.lostBody":
+    "插件找到了你私密笔记的加密备份，但这个保管库里已经没有任何笔记携带密钥。在完成「从笔记恢复密钥库」之前，任何新建的私密笔记或私密块都会写入一把全新的钥匙，而旧笔记将永远无法解密。\n\n请先取消，然后到设置页使用「从笔记恢复密钥库」——离线解密工具无法重建库内密钥，必须在这里完成。问题解决前请不要继续写入私密内容。",
+  "guard.lostOk": "我已了解，仍然继续",
+  "guard.lostBootNotice":
+    "发现了加密备份，但当前保管库里没有任何笔记携带密钥：密钥库已丢失。在创建新的私密内容之前，请先用设置页的「从笔记恢复密钥库」重建——新建的钥匙会让旧笔记永远解不开。",
+  "guard.lostAckNotice":
+    "本次会话内已确认。在重建密钥库之前，每次新建私密笔记或加密块都会再次提醒你。",
+  "settings.noKey": "还没有配置解密模式。创建第一篇隐私笔记或加密块时会引导你完成设置。",
   "settings.setupNow": "立即设置",
   "settings.password": "主密码",
   "settings.recovery": "恢复密钥",
@@ -653,7 +672,7 @@ const zh: Record<string, string> = {
   "settings.lockAllDesc": "立刻清空内存里的所有密钥。",
 
   // ---- misc / errors ----
-  "error.notInit": "还没有设置主密码，请先完成初始化",
+  "error.notInit": "还没有配置解密模式，请先完成初始化",
   "error.badEnvelope": "文件不是有效的加密笔记，或已被其他工具破坏",
   "error.keyringMissing": "找不到密钥库，无法读取加密笔记",
   "error.wrongSecret": "密钥不正确",
@@ -753,7 +772,7 @@ const zh: Record<string, string> = {
   "settings.totpHintB": "忘记主密码时用恢复密钥重设；恢复密钥与验证器种子是两条独立的路。",
   "settings.securityLong": "主密码不会保存在任何设备上，也不会被同步，因此无法被找回——任何声称能找回密码的工具都在骗你。忘记密码时，用恢复密钥重设主密码即可，笔记不会丢失。恢复密钥也丢了，数据就永久无法解密。",
   "settings.offlineName": "导出离线解密工具",
-  "settings.offlineDesc2": "保存一份 decrypt.html，在没有 Obsidian 的机器上也能解密笔记。（v1.1 提供）",
+  "settings.offlineDesc2": "插件目录里有单文件 tools/decrypt.html，在没有 Obsidian 的机器上用浏览器打开即可解密笔记。",
   "settings.info": "说明",
   "settings.infoBody": "离线解密工具位于插件目录 tools/decrypt.html，可直接用浏览器打开。",
   "common.lock": "锁定",

@@ -3067,3 +3067,76 @@ test("guard swallows a cancellation error without showing an error notice", asyn
   );
   plugin.onunload();
 });
+
+/* ---------------- lost-keyring guard (2.2.x regression) ----------------- */
+
+test("sealed backups without a live key source are detected at boot", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring } = await import("../src/core/keyring");
+  const { keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  assert.equal(await plugin.notes.hasSealedBackups(), false, "no backup dir yet");
+  assert.equal((plugin as any).lostKeyring, false, "boot with nothing to guard");
+
+  // An old sealed note that no longer exists in the vault, kept only as a
+  // backup: the exact state where a silent fresh setup would strand it.
+  const vaultId = "d4000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  // sealNote returns the serialized envelope body directly.
+  const body = await sealNote(dek, vaultId, vaultId, "lost secret", keyCopyFromKeyringData(keyring));
+  harness.files.set(".obsidian/plugins/sealed-note/backups/notes/life_old.md.old.bak", body);
+
+  assert.equal(await plugin.notes.hasSealedBackups(), true, "a key-bearing sealed backup counts");
+  await (plugin as any).detectLostKeyring();
+  assert.equal((plugin as any).lostKeyring, true, "boot flags the lost keyring");
+  assert.equal(harness.notices.some((n: string) => /Rebuild keyring|恢复密钥库/i.test(n)), true, "boot warns");
+  plugin.onunload();
+});
+
+test("a lost keyring gates the setup wizard behind an explicit confirmation", async () => {
+  const { plugin, harness } = await boot();
+  const { setLanguage } = await import("../src/i18n");
+  const { Modal, findByText } = await import("./obsidian-stub");
+  setLanguage("en");
+  (plugin as any).lostKeyring = true;
+  (Modal as any).drive = true;
+  try {
+    // 1) Declining the warning aborts the wizard: no keyring is minted.
+    const declined = (plugin as any).confirmFreshKeyring();
+    const modal = harness.registered.modals[harness.registered.modals.length - 1];
+    assert.ok(modal, "the gate opened a modal");
+    findByText(modal.contentEl, "Cancel")!.click();
+    assert.equal(await declined, false, "cancel aborts the fresh setup");
+    assert.equal((plugin as any).lostKeyringAcked, false, "declining is not an acknowledgement");
+
+    // 2) Confirming proceeds once, and the session remembers it.
+    const accepted = (plugin as any).confirmFreshKeyring();
+    const modal2 = harness.registered.modals[harness.registered.modals.length - 1];
+    assert.notEqual(modal2, modal, "the second attempt opens a fresh modal");
+    findByText(modal2.contentEl, "I understand - continue anyway")!.click();
+    assert.equal(await accepted, true, "explicit confirmation continues the wizard");
+    assert.equal((plugin as any).lostKeyringAcked, true, "acknowledged for the session");
+
+    // 3) A third attempt must not modal-spam: reminder Notice, straight through.
+    const modalsBefore = harness.registered.modals.length;
+    const noticesBefore = harness.notices.length;
+    assert.equal(await (plugin as any).confirmFreshKeyring(), true, "acknowledged attempts pass");
+    assert.equal(harness.registered.modals.length, modalsBefore, "no new modal after ack");
+    assert.ok(harness.notices.length > noticesBefore, "a reminder notice fired instead");
+  } finally {
+    (Modal as any).drive = false;
+  }
+  plugin.onunload();
+});
+
+test("a vault with a live key source is never flagged as lost", async () => {
+  const { plugin } = await boot();
+  await seedInlineKey(plugin); // creates a sealed note that carries the key copy
+  assert.equal(await plugin.hasKeyring(), true, "the anchor note is a key source");
+  await (plugin as any).detectLostKeyring();
+  assert.equal((plugin as any).lostKeyring, false, "healthy vault: no loss flag");
+  assert.equal(await (plugin as any).confirmFreshKeyring(), true, "setup runs ungated");
+  plugin.onunload();
+});

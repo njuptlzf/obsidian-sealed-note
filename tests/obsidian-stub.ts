@@ -21,6 +21,8 @@ export interface Registered {
   activeLeafSwitches: any[];
   cleanups: Function[];
   editorExtensions: any[];
+  /** every Modal constructed under the active harness, for tests to drive */
+  modals: any[];
 }
 
 export interface Harness {
@@ -127,12 +129,28 @@ export function createEl(): any {
     appendText(t: string) {
       this.text += t;
     },
-    addEventListener() {},
+    listeners: {} as Record<string, Function[]>,
+    addEventListener(type: string, fn: Function) {
+      (this.listeners[type] ??= []).push(fn);
+    },
     removeEventListener() {},
     focus() {},
-    click() {},
+    click() {
+      for (const fn of this.listeners.click ?? []) fn({ key: "" });
+    },
   };
   return el;
+}
+
+/** Depth-first search for a stub element whose text matches (for driving modals). */
+export function findByText(root: any, text: string): any {
+  if (!root) return null;
+  if (root.text === text) return root;
+  for (const child of root.children ?? []) {
+    const hit = findByText(child, text);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 export function buildHarness(): { obsidian: any; harness: Harness } {
@@ -151,6 +169,7 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     activeLeafSwitches: [],
     cleanups: [],
     editorExtensions: [],
+    modals: [],
   };
 
   const files = new Map<string, string>();
@@ -387,11 +406,26 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
   class Modal {
     app: any;
     contentEl = createEl();
+    /** tests push drive=true to get real open/close wiring; default is inert */
+    static drive = false;
+    private opened = false;
     constructor(app: any) {
       this.app = app;
+      active().registered.modals.push(this);
     }
-    open() {}
-    close() {}
+    open() {
+      if (!Modal.drive) return;
+      this.opened = true;
+      this.onOpen();
+    }
+    close() {
+      if (!Modal.drive) return;
+      if (!this.opened) return;
+      this.opened = false;
+      this.onClose();
+    }
+    onOpen() {}
+    onClose() {}
   }
 
   class Setting {

@@ -163,6 +163,33 @@ export class SealedNoteStore {
     return [...this.vaultPaths];
   }
 
+  /**
+   * True when the backup dir still holds a sealed envelope that carries a key
+   * copy while no live note does. That combination is the signature of a lost
+   * keyring (deleted/revealed notes), not a fresh vault, and the plugin warns
+   * before minting a new key over the old ciphertext. Reads only; never
+   * modifies the backups.
+   */
+  async hasSealedBackups(): Promise<boolean> {
+    const dir = normalizePath(`${this.pluginDir}/backups/notes`);
+    let listed: { files?: string[] };
+    try {
+      listed = await this.app.vault.adapter.list(dir);
+    } catch {
+      return false; // no backup dir yet: nothing was ever lost
+    }
+    for (const p of listed.files ?? []) {
+      if (!p.endsWith(".bak")) continue;
+      try {
+        const raw = await this.app.vault.adapter.read(p);
+        if (noteBodyState(raw) === "sealed" && raw.includes(`"keys"`)) return true;
+      } catch {
+        /* unreadable backup: not evidence */
+      }
+    }
+    return false;
+  }
+
   /** Drop a path when a note is deleted or permanently unlocked. */
   unmarkSealed(path: string): Promise<void> {
     this.vaultPaths.delete(path);
