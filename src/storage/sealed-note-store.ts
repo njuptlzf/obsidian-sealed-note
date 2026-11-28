@@ -164,30 +164,73 @@ export class SealedNoteStore {
   }
 
   /**
-   * True when the backup dir still holds a sealed envelope that carries a key
-   * copy while no live note does. That combination is the signature of a lost
-   * keyring (deleted/revealed notes), not a fresh vault, and the plugin warns
-   * before minting a new key over the old ciphertext. Reads only; never
-   * modifies the backups.
+   * Every sealed backup that carries a key copy, newest stamp per original
+   * note name. The backup dir is where the ciphertext goes when the live note
+   * is revealed, deleted, or renamed away - recovery must look here too, or
+   * the loss warning points at an action that can never find anything.
+   * Reads only; never modifies the backups.
    */
-  async hasSealedBackups(): Promise<boolean> {
+  async listSealedBackups(): Promise<Array<{ path: string; body: string; name: string }>> {
     const dir = normalizePath(`${this.pluginDir}/backups/notes`);
     let listed: { files?: string[] };
     try {
       listed = await this.app.vault.adapter.list(dir);
     } catch {
-      return false; // no backup dir yet: nothing was ever lost
+      return []; // no backup dir yet: nothing was ever lost
     }
+    const newest = new Map<string, { path: string; body: string; name: string }>();
     for (const p of listed.files ?? []) {
       if (!p.endsWith(".bak")) continue;
       try {
         const raw = await this.app.vault.adapter.read(p);
-        if (noteBodyState(raw) === "sealed" && raw.includes(`"keys"`)) return true;
+        if (noteBodyState(raw) !== "sealed") continue;
+        if (!parseNoteEnvelope(raw)?.keys) continue;
+        // "<name>.<ISO stamp>.bak": ISO stamps sort lexicographically, so the
+        // greatest path per stripped name is the newest copy of that note.
+        const key = p.replace(/\.[0-9]{4}-[0-9]{2}-[0-9]{2}T[^/]*\.bak$/, "");
+        const prev = newest.get(key);
+        if (!prev || p > prev.path) {
+          newest.set(key, { path: p, body: raw, name: key.split("/").pop() ?? key });
+        }
       } catch {
         /* unreadable backup: not evidence */
       }
     }
-    return false;
+    return [...newest.values()];
+  }
+
+  /**
+   * Write a sealed backup body back into the vault as a live note so the
+   * keyring it carries has a home again. The path is derived from the backup
+   * file name under a recovered/ folder (the underscore-joined original name
+   * is kept verbatim: guessing the original slashes is ambiguous, and the
+   * envelope - not the path - is what makes it a private note). Never
+   * overwrites an existing file. Returns the created path.
+   */
+  async restoreBackupAsNote(backupPath: string): Promise<string> {
+    const body = await this.app.vault.adapter.read(backupPath);
+    if (noteBodyState(body) !== "sealed") throw Err.badEnvelope(backupPath);
+    const base = (backupPath.split("/").pop() ?? "recovered.md").replace(
+      /\.[0-9]{4}-[0-9]{2}-[0-9]{2}T[^/]*\.bak$/,
+      "",
+    );
+    let target = normalizePath(`recovered/${base}`);
+    if (this.app.vault.getAbstractFileByPath(target)) {
+      target = normalizePath(`recovered/${base.replace(/\.md$/, "")} (recovered).md`);
+      if (this.app.vault.getAbstractFileByPath(target)) {
+        throw Err.io(t("error.fileExists", { path: target }));
+      }
+    }
+    await this.ensureFolder(target);
+    await this.app.vault.create(target, body);
+    await this.markSealed(target);
+    this.log.info("backup_restored_as_note", { path: target });
+    return target;
+  }
+
+  /** True when any recoverable sealed backup exists. */
+  async hasSealedBackups(): Promise<boolean> {
+    return (await this.listSealedBackups()).length > 0;
   }
 
   /** Drop a path when a note is deleted or permanently unlocked. */

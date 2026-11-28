@@ -2182,10 +2182,40 @@ export default class SealedNotePlugin extends Plugin {
 
     const result = await this.recovery.rebuild(picked, secret);
 
-    if (await this.hasKeyring()) await this.keyringStore.backupCurrent();
+    // The rebuilt keyring must live in memory from here on, whatever happens
+    // next: the restore step below needs requireKeyring() to resolve, and a
+    // declined restore still leaves this session usable.
+    this.unlockService.rememberKeyring(result.keyring);
+    this.vaultIdentifier = result.vaultId;
+
+    // A backup candidate has no live home in the vault. Without restoring it
+    // as a note, the rebuilt keyring exists only in memory: the next restart
+    // is "no keyring" again, and the loss guard would loop. Ask first.
+    if (result.backupPath) {
+      const restore = await new Promise<boolean>((resolve) => {
+        new ConfirmModal(
+          this.app,
+          {
+            title: t("notice.restoreBackupTitle"),
+            body: t("notice.restoreBackupBody", { source: result.source }),
+            confirmText: t("notice.restoreBackupOk"),
+          },
+          resolve,
+        ).open();
+      });
+      if (!restore) {
+        // Memory-only: usable this session, gone on restart. Keep the loss
+        // flag set so the guard keeps warning, and say so plainly.
+        new Notice(t("notice.keyringMemoryOnly"), 12000);
+        this.log.info("keyring_rebuilt_memory_only", { source: result.source });
+        return;
+      }
+      await this.notes.restoreBackupAsNote(result.backupPath);
+    }
+
+    if (await this.keyringStore.exists()) await this.keyringStore.backupCurrent();
     await this.keyringStore.save(result.keyring);
     await this.keyringStore.acknowledgeRollback(result.keyring);
-    this.vaultIdentifier = result.vaultId;
 
     new Notice(
       t("notice.keyringRebuilt", { source: result.source, epoch: result.keyring.epoch, slot: result.slot }),

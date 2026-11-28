@@ -3200,3 +3200,97 @@ test("offline tool falls back to a path notice when there is no desktop shell", 
   assert.equal(harness.notices[harness.notices.length - 1], t("settings.infoBody"), "path notice shown");
   plugin.onunload();
 });
+
+/* ---------------- backup-based recovery (dead-loop fix) ----------------- */
+
+test("findCandidates includes sealed backups, not only live notes", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "f6000000-2222-4333-8444-555555555555";
+  const recovery = generateRecoveryKey();
+  const { keyring, dek } = await createKeyring(vaultId, "pw-loop-123456", recovery, { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "the only copy", keyCopyFromKeyringData(keyring));
+
+  // The dead loop state: nothing sealed lives in the vault, only backups.
+  const dir = ".obsidian/plugins/sealed-note/backups/notes";
+  harness.files.set(`${dir}/life_apikey.md.2026-11-25T07-07-44-479Z.bak`, body);
+  harness.files.set(`${dir}/life_apikey.md.2026-11-27T03-17-05-044Z.bak`, body); // newer stamp, same note
+
+  const candidates = await plugin.recovery.findCandidates();
+  assert.equal(candidates.length, 1, "two stamps of one note collapse to the newest");
+  assert.equal(candidates[0].backupPath, `${dir}/life_apikey.md.2026-11-27T03-17-05-044Z.bak`);
+  assert.equal(candidates[0].path, "life_apikey.md", "displayed as the original note name");
+
+  // Rebuild from the backup candidate verifies the recovery key and returns
+  // the backupPath so the caller can give the keyring a live home.
+  const result = await plugin.recovery.rebuild(candidates[0], recovery);
+  assert.equal(result.backupPath, candidates[0].backupPath, "result carries the backup source");
+  assert.equal(result.slot, "recovery", "recovery key unwrapped the DEK");
+  await assert.rejects(() => plugin.recovery.rebuild(candidates[0], "wrong-secret"), /wrong|incorrect|不对/i);
+  plugin.onunload();
+});
+
+test("restoring a backup as a note gives the rebuilt keyring a live home", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote, noteBodyState } = await import("../src/core/format");
+
+  const vaultId = "f7000000-2222-4333-8444-555555555555";
+  const recovery = generateRecoveryKey();
+  const { keyring, dek } = await createKeyring(vaultId, "pw-home-123456", recovery, { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "home test", keyCopyFromKeyringData(keyring));
+  const backup = ".obsidian/plugins/sealed-note/backups/notes/life_home.md.2026-11-27T03-17-05-044Z.bak";
+  harness.files.set(backup, body);
+
+  assert.equal(await plugin.hasKeyring(), false, "vault has no key source yet");
+
+  // The persistence chain rebuildKeyringFromNote runs after a confirmed restore.
+  const target = await plugin.notes.restoreBackupAsNote(backup);
+  assert.equal(target, "recovered/life_home.md", "restored under recovered/");
+  assert.equal(noteBodyState(harness.files.get(target)!), "sealed", "the envelope is intact");
+  assert.equal(plugin.notes.isSealedPath(target), true, "registered as a vault note");
+
+  plugin.unlockService.rememberKeyring(keyring);
+  await plugin.keyringStore.save(keyring);
+  assert.equal(await plugin.hasKeyring(), true, "keyring now survives a restart");
+  const loaded = await plugin.keyringStore.load();
+  assert.equal(loaded?.vaultId, vaultId, "loaded from the restored note");
+
+  // A second restore of the same backup must not clobber the first file.
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/backups/notes/life_home.md.2026-11-28T01-00-00-000Z.bak",
+    body,
+  );
+  const second = await plugin.notes.restoreBackupAsNote(
+    ".obsidian/plugins/sealed-note/backups/notes/life_home.md.2026-11-28T01-00-00-000Z.bak",
+  );
+  assert.equal(second, "recovered/life_home (recovered).md", "collision gets a suffix, no overwrite");
+  plugin.onunload();
+});
+
+test("loss guard and recovery read the same pool", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "f8000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "pool", keyCopyFromKeyringData(keyring));
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/backups/notes/life_pool.md.2026-11-27T03-17-05-044Z.bak",
+    body,
+  );
+
+  // Whatever the guard flags as "lost", recovery must find at least one
+  // candidate for: otherwise the warning points at an action that fails.
+  await (plugin as any).detectLostKeyring();
+  assert.equal((plugin as any).lostKeyring, true, "guard fires");
+  const candidates = await plugin.recovery.findCandidates();
+  assert.ok(candidates.length >= 1, "recovery sees what the guard saw");
+  plugin.onunload();
+});
