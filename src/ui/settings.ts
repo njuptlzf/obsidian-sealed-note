@@ -66,6 +66,23 @@ export class SealedNoteSettingTab extends PluginSettingTab {
           this.display();
         })();
       });
+      // "No keyring" has two very different causes: a brand-new vault (set up
+      // above is right) and a LOST keyring (old notes still hold the key).
+      // The loss guard's modal tells the user to rebuild - so the rebuild
+      // action must be visible here too, not only in the initialized branch
+      // below, which this screen never reaches.
+      if (await this.plugin.notes.hasSealedBackups()) {
+        card.createEl("p", { text: t("guard.lostBootNotice"), cls: "sealed-error" });
+        new Setting(card)
+          .setName(t("settings.rebuild"))
+          .setDesc(t("settings.rebuildDesc"))
+          .addButton((b) =>
+            b.setButtonText(t("settings.rebuildButton")).onClick(async () => {
+              await this.plugin.rebuildKeyringFromNote();
+              this.display();
+            }),
+          );
+      }
       return;
     }
 
@@ -246,14 +263,17 @@ export class SealedNoteSettingTab extends PluginSettingTab {
         }),
       );
 
-    // Private-block quick guide, one <p> per point. createFragment is a
-    // runtime global (not a module export), so the typed API is
-    // activeDocument here; popout windows keep their own document.
-    const helpFrag = activeDocument.createDocumentFragment();
+    // Private-block quick guide, one <p> per point. Built directly into
+    // descEl rather than passed through setDesc(): a fragment from
+    // activeDocument is not instanceof the main window's DocumentFragment in
+    // popout windows, and setDesc's fragment branch then stringifies it to
+    // "[object DocumentFragment]" (observed on 1.13.7). descEl is plain DOM
+    // either way, so this path is realm-proof.
+    const helpRow = new Setting(parent).setName(t("settings.blockHelpTitle"));
+    helpRow.descEl.empty();
     for (const key of BLOCK_HELP_KEYS) {
-      helpFrag.createEl("p", { text: t(key), cls: "sealed-hint" });
+      helpRow.descEl.createEl("p", { text: t(key), cls: "sealed-hint" });
     }
-    new Setting(parent).setName(t("settings.blockHelpTitle")).setDesc(helpFrag);
 
     new Setting(parent)
       .setName(t("settings.confirmDecrypt"))

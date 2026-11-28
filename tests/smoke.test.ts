@@ -3140,3 +3140,50 @@ test("a vault with a live key source is never flagged as lost", async () => {
   assert.equal(await (plugin as any).confirmFreshKeyring(), true, "setup runs ungated");
   plugin.onunload();
 });
+
+/* ---------------- settings tab rendering (2.3.x regressions) ------------ */
+
+test("settings: the private-block guide renders as paragraphs, not a stringified fragment", async () => {
+  const { plugin, harness } = await boot();
+  const { SealedNoteSettingTab } = await import("../src/ui/settings");
+  const { t, setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const tab = new SealedNoteSettingTab(harness.app, plugin);
+  tab.display();
+  const row = harness.registered.settings.find((s: any) => s.nameEl.text === t("settings.blockHelpTitle"));
+  assert.ok(row, "the guide row exists");
+  assert.ok(!row.descEl.text.includes("[object"), "desc is not a stringified object");
+  assert.equal(row.descEl.children.length, 4, "four guide paragraphs");
+  assert.ok(row.descEl.children.every((c: any) => c.tag === "p"), "each line is a <p>");
+  plugin.onunload();
+});
+
+test("settings: a lost keyring with backups shows the rebuild action on the uninitialized card", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+  const { SealedNoteSettingTab } = await import("../src/ui/settings");
+  const { t, setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+
+  const vaultId = "e5000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "lost", keyCopyFromKeyringData(keyring));
+  harness.files.set(".obsidian/plugins/sealed-note/backups/notes/life_old.md.old.bak", body);
+
+  assert.equal(await plugin.hasKeyring(), false, "no live key source");
+  const tab = new SealedNoteSettingTab(harness.app, plugin);
+  tab.display();
+  // renderStatus is async; wait for the uninitialized branch to add the row.
+  for (
+    let i = 0;
+    i < 50 && !harness.registered.settings.some((s: any) => s.nameEl.text === t("settings.rebuild"));
+    i++
+  ) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const rebuild = harness.registered.settings.find((s: any) => s.nameEl.text === t("settings.rebuild"));
+  assert.ok(rebuild, "the rebuild row appears even without a keyring");
+  plugin.onunload();
+});

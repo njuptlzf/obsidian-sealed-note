@@ -23,6 +23,8 @@ export interface Registered {
   editorExtensions: any[];
   /** every Modal constructed under the active harness, for tests to drive */
   modals: any[];
+  /** every Setting constructed under the active harness (settings tab rows) */
+  settings: any[];
 }
 
 export interface Harness {
@@ -170,6 +172,7 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     cleanups: [],
     editorExtensions: [],
     modals: [],
+    settings: [],
   };
 
   const files = new Map<string, string>();
@@ -430,13 +433,23 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
 
   class Setting {
     settingEl = createEl();
+    nameEl = createEl();
+    descEl = createEl();
     constructor(containerEl: any) {
       containerEl?.children?.push(this.settingEl);
+      active().registered.settings.push(this);
     }
-    setName() {
+    setName(name: string) {
+      this.nameEl.text = name;
       return this;
     }
-    setDesc() {
+    setDesc(desc: any) {
+      // Mirror the real Setting: a string sets text; a fragment/node is
+      // appended. A non-fragment object stringifies, exactly like the app
+      // does when handed something it cannot append.
+      if (typeof desc === "string") this.descEl.text = desc;
+      else if (desc && (desc.children || desc.childNodes)) this.descEl.appendChild(desc);
+      else if (desc != null) this.descEl.text = String(desc);
       return this;
     }
     setHeading() {
