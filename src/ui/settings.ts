@@ -1,7 +1,6 @@
 /** Settings tab. Also the place where keyring state is made visible. */
 
 import { App, Modal, Notice, PluginSettingTab, Setting, requireApiVersion } from "obsidian";
-import type { SettingDefinitionItem } from "obsidian";
 import type SealedNotePlugin from "../main";
 import { describeGuardWait, guardRemainingMs, SLOT_PASSWORD } from "../core/keyring";
 import { describeError } from "../util/errors";
@@ -26,72 +25,16 @@ export class SealedNoteSettingTab extends PluginSettingTab {
   }
 
   /**
-   * Declarative definitions (Obsidian 1.13+) make these settings searchable.
-   * The dynamic keyring status card stays in `display()` for older versions;
-   * on 1.13+ Obsidian renders these definitions instead and skips display().
-   * Both paths must stay in sync when a setting is added or changed.
-   *
-   * `getControlValue`/`setControlValue` below route the declarative controls
-   * to the plugin's `settingsData` (it does not use the reserved `settings`
-   * member), and `setControlValue` goes through `saveSettings()` so the
-   * language and status bar stay in sync.
+   * This tab renders entirely through display(). The declarative
+   * getSettingDefinitions() path (Obsidian 1.13+) was tried and removed: on
+   * 1.13 builds Obsidian renders ONLY the definitions and skips display(), so
+   * the dynamic keyring status card, the security notice and the advanced
+   * section (the offline-tool entry included) silently disappeared, and the
+   * language dropdown never re-rendered the page (definitions are cached).
+   * eslint's prefer-setting-definitions is a warning, not an error, and the
+   * community scanner lets approved plugins ship with warnings; losing
+   * settings search is cheaper than losing the status card.
    */
-  getSettingDefinitions(): SettingDefinitionItem[] {
-    return [
-      {
-        name: t("settings.sectionNotes"),
-        control: { type: "dropdown", key: "language", options: LANGUAGE_OPTIONS },
-      },
-      {
-        name: t("settings.showBadges"),
-        desc: t("settings.showBadgesDesc"),
-        control: { type: "toggle", key: "showInlineBadges" },
-      },
-      {
-        // Info row: declarative `desc` strings render as one paragraph, which
-        // buries a four-part guide. `render` gives us per-line <p> elements;
-        // the joined `desc` still feeds settings search (textContent is used).
-        name: t("settings.blockHelpTitle"),
-        desc: BLOCK_HELP_KEYS.map((key) => t(key)).join(" "),
-        aliases: t("settings.blockHelpAliases").split(",").map((s) => s.trim()),
-        render: (setting) => {
-          setting.descEl.empty();
-          for (const key of BLOCK_HELP_KEYS) {
-            setting.descEl.createEl("p", { text: t(key), cls: "sealed-hint" });
-          }
-        },
-      },
-      {
-        name: t("settings.confirmDecrypt"),
-        desc: t("settings.confirmDecryptDesc"),
-        control: { type: "toggle", key: "confirmWholeNoteDecrypt" },
-      },
-      {
-        name: t("settings.lockBlur"),
-        desc: t("settings.lockBlurDesc"),
-        control: {
-          type: "dropdown",
-          key: "lockPolicy",
-          options: {
-            blur: t("settings.lockPolicy.blur"),
-            close: t("settings.lockPolicy.close"),
-            session: t("settings.lockPolicy.session"),
-          },
-        },
-      },
-    ];
-  }
-
-  getControlValue(key: string): unknown {
-    const values = this.plugin.settingsData as unknown as Record<string, unknown>;
-    return values[key];
-  }
-
-  setControlValue(key: string, value: unknown): void {
-    (this.plugin.settingsData as unknown as Record<string, unknown>)[key] = value;
-    void this.plugin.saveSettings();
-  }
-
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
@@ -303,11 +246,9 @@ export class SealedNoteSettingTab extends PluginSettingTab {
         }),
       );
 
-    // Mirror of the declarative info row above (both paths must stay in sync):
-    // the private-block quick guide, one <p> per point.
-    // Same pattern as inline/postprocessor.ts: activeDocument keeps popout
-    // windows on their own document, and createFragment is a runtime global
-    // (not a module export), so the typed API is activeDocument here.
+    // Private-block quick guide, one <p> per point. createFragment is a
+    // runtime global (not a module export), so the typed API is
+    // activeDocument here; popout windows keep their own document.
     const helpFrag = activeDocument.createDocumentFragment();
     for (const key of BLOCK_HELP_KEYS) {
       helpFrag.createEl("p", { text: t(key), cls: "sealed-hint" });
