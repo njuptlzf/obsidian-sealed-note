@@ -3067,3 +3067,230 @@ test("guard swallows a cancellation error without showing an error notice", asyn
   );
   plugin.onunload();
 });
+
+/* ---------------- lost-keyring guard (2.2.x regression) ----------------- */
+
+test("sealed backups without a live key source are detected at boot", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring } = await import("../src/core/keyring");
+  const { keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  assert.equal(await plugin.notes.hasSealedBackups(), false, "no backup dir yet");
+  assert.equal((plugin as any).lostKeyring, false, "boot with nothing to guard");
+
+  // An old sealed note that no longer exists in the vault, kept only as a
+  // backup: the exact state where a silent fresh setup would strand it.
+  const vaultId = "d4000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  // sealNote returns the serialized envelope body directly.
+  const body = await sealNote(dek, vaultId, vaultId, "lost secret", keyCopyFromKeyringData(keyring));
+  harness.files.set(".obsidian/plugins/sealed-note/backups/notes/life_old.md.old.bak", body);
+
+  assert.equal(await plugin.notes.hasSealedBackups(), true, "a key-bearing sealed backup counts");
+  await (plugin as any).detectLostKeyring();
+  assert.equal((plugin as any).lostKeyring, true, "boot flags the lost keyring");
+  assert.equal(harness.notices.some((n: string) => /Rebuild keyring|恢复密钥库/i.test(n)), true, "boot warns");
+  plugin.onunload();
+});
+
+test("a lost keyring gates the setup wizard behind an explicit confirmation", async () => {
+  const { plugin, harness } = await boot();
+  const { setLanguage } = await import("../src/i18n");
+  const { Modal, findByText } = await import("./obsidian-stub");
+  setLanguage("en");
+  (plugin as any).lostKeyring = true;
+  (Modal as any).drive = true;
+  try {
+    // 1) Declining the warning aborts the wizard: no keyring is minted.
+    const declined = (plugin as any).confirmFreshKeyring();
+    const modal = harness.registered.modals[harness.registered.modals.length - 1];
+    assert.ok(modal, "the gate opened a modal");
+    findByText(modal.contentEl, "Cancel")!.click();
+    assert.equal(await declined, false, "cancel aborts the fresh setup");
+    assert.equal((plugin as any).lostKeyringAcked, false, "declining is not an acknowledgement");
+
+    // 2) Confirming proceeds once, and the session remembers it.
+    const accepted = (plugin as any).confirmFreshKeyring();
+    const modal2 = harness.registered.modals[harness.registered.modals.length - 1];
+    assert.notEqual(modal2, modal, "the second attempt opens a fresh modal");
+    findByText(modal2.contentEl, "I understand - continue anyway")!.click();
+    assert.equal(await accepted, true, "explicit confirmation continues the wizard");
+    assert.equal((plugin as any).lostKeyringAcked, true, "acknowledged for the session");
+
+    // 3) A third attempt must not modal-spam: reminder Notice, straight through.
+    const modalsBefore = harness.registered.modals.length;
+    const noticesBefore = harness.notices.length;
+    assert.equal(await (plugin as any).confirmFreshKeyring(), true, "acknowledged attempts pass");
+    assert.equal(harness.registered.modals.length, modalsBefore, "no new modal after ack");
+    assert.ok(harness.notices.length > noticesBefore, "a reminder notice fired instead");
+  } finally {
+    (Modal as any).drive = false;
+  }
+  plugin.onunload();
+});
+
+test("a vault with a live key source is never flagged as lost", async () => {
+  const { plugin } = await boot();
+  await seedInlineKey(plugin); // creates a sealed note that carries the key copy
+  assert.equal(await plugin.hasKeyring(), true, "the anchor note is a key source");
+  await (plugin as any).detectLostKeyring();
+  assert.equal((plugin as any).lostKeyring, false, "healthy vault: no loss flag");
+  assert.equal(await (plugin as any).confirmFreshKeyring(), true, "setup runs ungated");
+  plugin.onunload();
+});
+
+/* ---------------- settings tab rendering (2.3.x regressions) ------------ */
+
+test("settings: the private-block guide renders as paragraphs, not a stringified fragment", async () => {
+  const { plugin, harness } = await boot();
+  const { SealedNoteSettingTab } = await import("../src/ui/settings");
+  const { t, setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const tab = new SealedNoteSettingTab(harness.app, plugin);
+  tab.display();
+  const row = harness.registered.settings.find((s: any) => s.nameEl.text === t("settings.blockHelpTitle"));
+  assert.ok(row, "the guide row exists");
+  assert.ok(!row.descEl.text.includes("[object"), "desc is not a stringified object");
+  assert.equal(row.descEl.children.length, 4, "four guide paragraphs");
+  assert.ok(row.descEl.children.every((c: any) => c.tag === "p"), "each line is a <p>");
+  plugin.onunload();
+});
+
+test("settings: a lost keyring with backups shows the rebuild action on the uninitialized card", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+  const { SealedNoteSettingTab } = await import("../src/ui/settings");
+  const { t, setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+
+  const vaultId = "e5000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "lost", keyCopyFromKeyringData(keyring));
+  harness.files.set(".obsidian/plugins/sealed-note/backups/notes/life_old.md.old.bak", body);
+
+  assert.equal(await plugin.hasKeyring(), false, "no live key source");
+  const tab = new SealedNoteSettingTab(harness.app, plugin);
+  tab.display();
+  // renderStatus is async; wait for the uninitialized branch to add the row.
+  for (
+    let i = 0;
+    i < 50 && !harness.registered.settings.some((s: any) => s.nameEl.text === t("settings.rebuild"));
+    i++
+  ) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const rebuild = harness.registered.settings.find((s: any) => s.nameEl.text === t("settings.rebuild"));
+  assert.ok(rebuild, "the rebuild row appears even without a keyring");
+  plugin.onunload();
+});
+
+test("offline tool falls back to a path notice when there is no desktop shell", async () => {
+  const { plugin, harness } = await boot();
+  const { SealedNoteSettingTab } = await import("../src/ui/settings");
+  const { t, setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const tab = new SealedNoteSettingTab(harness.app, plugin);
+  const before = harness.notices.length;
+  (tab as any).openOfflineTool(false);
+  assert.ok(harness.notices.length > before, "a notice fired");
+  assert.equal(harness.notices[harness.notices.length - 1], t("settings.infoBody"), "path notice shown");
+  plugin.onunload();
+});
+
+/* ---------------- backup-based recovery (dead-loop fix) ----------------- */
+
+test("findCandidates includes sealed backups, not only live notes", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "f6000000-2222-4333-8444-555555555555";
+  const recovery = generateRecoveryKey();
+  const { keyring, dek } = await createKeyring(vaultId, "pw-loop-123456", recovery, { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "the only copy", keyCopyFromKeyringData(keyring));
+
+  // The dead loop state: nothing sealed lives in the vault, only backups.
+  const dir = ".obsidian/plugins/sealed-note/backups/notes";
+  harness.files.set(`${dir}/life_apikey.md.2026-11-25T07-07-44-479Z.bak`, body);
+  harness.files.set(`${dir}/life_apikey.md.2026-11-27T03-17-05-044Z.bak`, body); // newer stamp, same note
+
+  const candidates = await plugin.recovery.findCandidates();
+  assert.equal(candidates.length, 1, "two stamps of one note collapse to the newest");
+  assert.equal(candidates[0].backupPath, `${dir}/life_apikey.md.2026-11-27T03-17-05-044Z.bak`);
+  assert.equal(candidates[0].path, "life_apikey.md", "displayed as the original note name");
+
+  // Rebuild from the backup candidate verifies the recovery key and returns
+  // the backupPath so the caller can give the keyring a live home.
+  const result = await plugin.recovery.rebuild(candidates[0], recovery);
+  assert.equal(result.backupPath, candidates[0].backupPath, "result carries the backup source");
+  assert.equal(result.slot, "recovery", "recovery key unwrapped the DEK");
+  await assert.rejects(() => plugin.recovery.rebuild(candidates[0], "wrong-secret"), /wrong|incorrect|不对/i);
+  plugin.onunload();
+});
+
+test("restoring a backup as a note gives the rebuilt keyring a live home", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote, noteBodyState } = await import("../src/core/format");
+
+  const vaultId = "f7000000-2222-4333-8444-555555555555";
+  const recovery = generateRecoveryKey();
+  const { keyring, dek } = await createKeyring(vaultId, "pw-home-123456", recovery, { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "home test", keyCopyFromKeyringData(keyring));
+  const backup = ".obsidian/plugins/sealed-note/backups/notes/life_home.md.2026-11-27T03-17-05-044Z.bak";
+  harness.files.set(backup, body);
+
+  assert.equal(await plugin.hasKeyring(), false, "vault has no key source yet");
+
+  // The persistence chain rebuildKeyringFromNote runs after a confirmed restore.
+  const target = await plugin.notes.restoreBackupAsNote(backup);
+  assert.equal(target, "recovered/life_home.md", "restored under recovered/");
+  assert.equal(noteBodyState(harness.files.get(target)!), "sealed", "the envelope is intact");
+  assert.equal(plugin.notes.isSealedPath(target), true, "registered as a vault note");
+
+  plugin.unlockService.rememberKeyring(keyring);
+  await plugin.keyringStore.save(keyring);
+  assert.equal(await plugin.hasKeyring(), true, "keyring now survives a restart");
+  const loaded = await plugin.keyringStore.load();
+  assert.equal(loaded?.vaultId, vaultId, "loaded from the restored note");
+
+  // A second restore of the same backup must not clobber the first file.
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/backups/notes/life_home.md.2026-11-28T01-00-00-000Z.bak",
+    body,
+  );
+  const second = await plugin.notes.restoreBackupAsNote(
+    ".obsidian/plugins/sealed-note/backups/notes/life_home.md.2026-11-28T01-00-00-000Z.bak",
+  );
+  assert.equal(second, "recovered/life_home (recovered).md", "collision gets a suffix, no overwrite");
+  plugin.onunload();
+});
+
+test("loss guard and recovery read the same pool", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "f8000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "pool", keyCopyFromKeyringData(keyring));
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/backups/notes/life_pool.md.2026-11-27T03-17-05-044Z.bak",
+    body,
+  );
+
+  // Whatever the guard flags as "lost", recovery must find at least one
+  // candidate for: otherwise the warning points at an action that fails.
+  await (plugin as any).detectLostKeyring();
+  assert.equal((plugin as any).lostKeyring, true, "guard fires");
+  const candidates = await plugin.recovery.findCandidates();
+  assert.ok(candidates.length >= 1, "recovery sees what the guard saw");
+  plugin.onunload();
+});

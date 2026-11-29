@@ -21,6 +21,10 @@ export interface Registered {
   activeLeafSwitches: any[];
   cleanups: Function[];
   editorExtensions: any[];
+  /** every Modal constructed under the active harness, for tests to drive */
+  modals: any[];
+  /** every Setting constructed under the active harness (settings tab rows) */
+  settings: any[];
 }
 
 export interface Harness {
@@ -37,6 +41,21 @@ export interface Harness {
   stuckPaths: Set<string>;
   app: any;
 }
+
+/**
+ * Mutable so tests can flip the desktop path of the offline-tool opener.
+ * Headless defaults to NOT the desktop Electron app, so openOfflineTool()
+ * falls back to the path Notice instead of calling a nonexistent shell.
+ */
+export const Platform = {
+  isDesktop: true,
+  isDesktopApp: false,
+  isMobile: false,
+  isMobileApp: false,
+  isIosApp: false,
+  isAndroidApp: false,
+  isPhone: false,
+};
 
 /**
  * The exported classes must record into the harness created for the current
@@ -127,12 +146,28 @@ export function createEl(): any {
     appendText(t: string) {
       this.text += t;
     },
-    addEventListener() {},
+    listeners: {} as Record<string, Function[]>,
+    addEventListener(type: string, fn: Function) {
+      (this.listeners[type] ??= []).push(fn);
+    },
     removeEventListener() {},
     focus() {},
-    click() {},
+    click() {
+      for (const fn of this.listeners.click ?? []) fn({ key: "" });
+    },
   };
   return el;
+}
+
+/** Depth-first search for a stub element whose text matches (for driving modals). */
+export function findByText(root: any, text: string): any {
+  if (!root) return null;
+  if (root.text === text) return root;
+  for (const child of root.children ?? []) {
+    const hit = findByText(child, text);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 export function buildHarness(): { obsidian: any; harness: Harness } {
@@ -151,6 +186,8 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     activeLeafSwitches: [],
     cleanups: [],
     editorExtensions: [],
+    modals: [],
+    settings: [],
   };
 
   const files = new Map<string, string>();
@@ -387,22 +424,47 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
   class Modal {
     app: any;
     contentEl = createEl();
+    /** tests push drive=true to get real open/close wiring; default is inert */
+    static drive = false;
+    private opened = false;
     constructor(app: any) {
       this.app = app;
+      active().registered.modals.push(this);
     }
-    open() {}
-    close() {}
+    open() {
+      if (!Modal.drive) return;
+      this.opened = true;
+      this.onOpen();
+    }
+    close() {
+      if (!Modal.drive) return;
+      if (!this.opened) return;
+      this.opened = false;
+      this.onClose();
+    }
+    onOpen() {}
+    onClose() {}
   }
 
   class Setting {
     settingEl = createEl();
+    nameEl = createEl();
+    descEl = createEl();
     constructor(containerEl: any) {
       containerEl?.children?.push(this.settingEl);
+      active().registered.settings.push(this);
     }
-    setName() {
+    setName(name: string) {
+      this.nameEl.text = name;
       return this;
     }
-    setDesc() {
+    setDesc(desc: any) {
+      // Mirror the real Setting: a string sets text; a fragment/node is
+      // appended. A non-fragment object stringifies, exactly like the app
+      // does when handed something it cannot append.
+      if (typeof desc === "string") this.descEl.text = desc;
+      else if (desc && (desc.children || desc.childNodes)) this.descEl.appendChild(desc);
+      else if (desc != null) this.descEl.text = String(desc);
       return this;
     }
     setHeading() {
@@ -519,7 +581,7 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     showAtPosition() {}
   }
 
-  const obsidian = {
+    const obsidian = {
     Plugin,
     Modal,
     Setting,
@@ -532,6 +594,7 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
     TFolder,
     Notice,
     Menu,
+    Platform,
     normalizePath: (p: string) => p.replace(/\\/g, "/").replace(/\/+/g, "/"),
     setIcon: () => undefined,
     parseYaml: () => ({}),

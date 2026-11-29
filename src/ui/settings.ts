@@ -1,13 +1,16 @@
 /** Settings tab. Also the place where keyring state is made visible. */
 
-import { App, Modal, Notice, PluginSettingTab, Setting, requireApiVersion } from "obsidian";
-import type { SettingDefinitionItem } from "obsidian";
+import { App, Modal, Notice, Platform, PluginSettingTab, Setting, normalizePath, requireApiVersion } from "obsidian";
 import type SealedNotePlugin from "../main";
 import { describeGuardWait, guardRemainingMs, SLOT_PASSWORD } from "../core/keyring";
 import { describeError } from "../util/errors";
 import { t, LANGUAGE_OPTIONS } from "../i18n";
 import type { Language } from "../i18n";
 import type { LockPolicy } from "../settings";
+import type { ElectronShell } from "../util/internal-types";
+
+/** Electron's require exists only in the desktop app, behind a Platform guard. */
+declare const require: ((id: "electron") => { shell: ElectronShell }) | undefined;
 
 /** i18n keys of the private-block quick guide, in render order. */
 const BLOCK_HELP_KEYS = [
@@ -26,72 +29,16 @@ export class SealedNoteSettingTab extends PluginSettingTab {
   }
 
   /**
-   * Declarative definitions (Obsidian 1.13+) make these settings searchable.
-   * The dynamic keyring status card stays in `display()` for older versions;
-   * on 1.13+ Obsidian renders these definitions instead and skips display().
-   * Both paths must stay in sync when a setting is added or changed.
-   *
-   * `getControlValue`/`setControlValue` below route the declarative controls
-   * to the plugin's `settingsData` (it does not use the reserved `settings`
-   * member), and `setControlValue` goes through `saveSettings()` so the
-   * language and status bar stay in sync.
+   * This tab renders entirely through display(). The declarative
+   * getSettingDefinitions() path (Obsidian 1.13+) was tried and removed: on
+   * 1.13 builds Obsidian renders ONLY the definitions and skips display(), so
+   * the dynamic keyring status card, the security notice and the advanced
+   * section (the offline-tool entry included) silently disappeared, and the
+   * language dropdown never re-rendered the page (definitions are cached).
+   * eslint's prefer-setting-definitions is a warning, not an error, and the
+   * community scanner lets approved plugins ship with warnings; losing
+   * settings search is cheaper than losing the status card.
    */
-  getSettingDefinitions(): SettingDefinitionItem[] {
-    return [
-      {
-        name: t("settings.sectionNotes"),
-        control: { type: "dropdown", key: "language", options: LANGUAGE_OPTIONS },
-      },
-      {
-        name: t("settings.showBadges"),
-        desc: t("settings.showBadgesDesc"),
-        control: { type: "toggle", key: "showInlineBadges" },
-      },
-      {
-        // Info row: declarative `desc` strings render as one paragraph, which
-        // buries a four-part guide. `render` gives us per-line <p> elements;
-        // the joined `desc` still feeds settings search (textContent is used).
-        name: t("settings.blockHelpTitle"),
-        desc: BLOCK_HELP_KEYS.map((key) => t(key)).join(" "),
-        aliases: t("settings.blockHelpAliases").split(",").map((s) => s.trim()),
-        render: (setting) => {
-          setting.descEl.empty();
-          for (const key of BLOCK_HELP_KEYS) {
-            setting.descEl.createEl("p", { text: t(key), cls: "sealed-hint" });
-          }
-        },
-      },
-      {
-        name: t("settings.confirmDecrypt"),
-        desc: t("settings.confirmDecryptDesc"),
-        control: { type: "toggle", key: "confirmWholeNoteDecrypt" },
-      },
-      {
-        name: t("settings.lockBlur"),
-        desc: t("settings.lockBlurDesc"),
-        control: {
-          type: "dropdown",
-          key: "lockPolicy",
-          options: {
-            blur: t("settings.lockPolicy.blur"),
-            close: t("settings.lockPolicy.close"),
-            session: t("settings.lockPolicy.session"),
-          },
-        },
-      },
-    ];
-  }
-
-  getControlValue(key: string): unknown {
-    const values = this.plugin.settingsData as unknown as Record<string, unknown>;
-    return values[key];
-  }
-
-  setControlValue(key: string, value: unknown): void {
-    (this.plugin.settingsData as unknown as Record<string, unknown>)[key] = value;
-    void this.plugin.saveSettings();
-  }
-
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
@@ -123,6 +70,23 @@ export class SealedNoteSettingTab extends PluginSettingTab {
           this.display();
         })();
       });
+      // "No keyring" has two very different causes: a brand-new vault (set up
+      // above is right) and a LOST keyring (old notes still hold the key).
+      // The loss guard's modal tells the user to rebuild - so the rebuild
+      // action must be visible here too, not only in the initialized branch
+      // below, which this screen never reaches.
+      if (await this.plugin.notes.hasSealedBackups()) {
+        card.createEl("p", { text: t("guard.lostBootNotice"), cls: "sealed-error" });
+        new Setting(card)
+          .setName(t("settings.rebuild"))
+          .setDesc(t("settings.rebuildDesc"))
+          .addButton((b) =>
+            b.setButtonText(t("settings.rebuildButton")).onClick(async () => {
+              await this.plugin.rebuildKeyringFromNote();
+              this.display();
+            }),
+          );
+      }
       return;
     }
 
@@ -303,16 +267,17 @@ export class SealedNoteSettingTab extends PluginSettingTab {
         }),
       );
 
-    // Mirror of the declarative info row above (both paths must stay in sync):
-    // the private-block quick guide, one <p> per point.
-    // Same pattern as inline/postprocessor.ts: activeDocument keeps popout
-    // windows on their own document, and createFragment is a runtime global
-    // (not a module export), so the typed API is activeDocument here.
-    const helpFrag = activeDocument.createDocumentFragment();
+    // Private-block quick guide, one <p> per point. Built directly into
+    // descEl rather than passed through setDesc(): a fragment from
+    // activeDocument is not instanceof the main window's DocumentFragment in
+    // popout windows, and setDesc's fragment branch then stringifies it to
+    // "[object DocumentFragment]" (observed on 1.13.7). descEl is plain DOM
+    // either way, so this path is realm-proof.
+    const helpRow = new Setting(parent).setName(t("settings.blockHelpTitle"));
+    helpRow.descEl.empty();
     for (const key of BLOCK_HELP_KEYS) {
-      helpFrag.createEl("p", { text: t(key), cls: "sealed-hint" });
+      helpRow.descEl.createEl("p", { text: t(key), cls: "sealed-hint" });
     }
-    new Setting(parent).setName(t("settings.blockHelpTitle")).setDesc(helpFrag);
 
     new Setting(parent)
       .setName(t("settings.confirmDecrypt"))
@@ -350,6 +315,34 @@ export class SealedNoteSettingTab extends PluginSettingTab {
 
   /* ---------------- advanced ---------------- */
 
+  /**
+   * Open the offline decrypt tool with the OS default handler (desktop), or
+   * reveal it in the file manager. `require("electron")` is only reached
+   * behind the Platform.isDesktopApp guard - the mobile runtime has no
+   * Electron and no file manager, so it falls back to the path Notice.
+   */
+  private openOfflineTool(reveal: boolean): void {
+    const dir = normalizePath(`${this.plugin.manifest.dir ?? ""}`);
+    const base = (this.app.vault.adapter as { getBasePath?(): string }).getBasePath?.() ?? "";
+    const toolPath = base ? normalizePath(`${base}/${dir}/tools/decrypt.html`) : `${dir}/tools/decrypt.html`;
+    if (Platform.isDesktopApp && typeof require === "function") {
+      try {
+        const shell = require("electron").shell;
+        if (reveal) {
+          shell.showItemInFolder(toolPath);
+          return;
+        }
+        void shell.openPath(toolPath).then((err: string) => {
+          if (err) new Notice(`${t("settings.offlineOpenFailed")}\n${toolPath}`, 10000);
+        });
+        return;
+      } catch {
+        /* no Electron shell: fall through to the path notice */
+      }
+    }
+    new Notice(t("settings.infoBody"), 8000);
+  }
+
   private renderAdvanced(parent: HTMLElement): void {
     new Setting(parent).setName(t("settings.sectionAdvanced")).setHeading();
 
@@ -357,9 +350,10 @@ export class SealedNoteSettingTab extends PluginSettingTab {
       .setName(t("settings.offlineName"))
       .setDesc(t("settings.offlineDesc2"))
       .addButton((btn) =>
-        btn.setButtonText(t("settings.info")).onClick(() => {
-          new Notice(t("settings.infoBody"), 8000);
-        }),
+        btn.setButtonText(t("settings.offlineOpen")).onClick(() => this.openOfflineTool(false)),
+      )
+      .addButton((btn) =>
+        btn.setButtonText(t("settings.offlineOpenFolder")).onClick(() => this.openOfflineTool(true)),
       );
 
     new Setting(parent)

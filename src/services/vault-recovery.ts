@@ -11,8 +11,8 @@
  */
 
 import { t } from "../i18n";
-import { App, TFile, normalizePath } from "obsidian";
-import { KeyCopy, NoteEnvelope, noteBodyState } from "../core/format";
+import { App, normalizePath } from "obsidian";
+import { KeyCopy, NoteEnvelope, noteBodyState, parseNoteEnvelope } from "../core/format";
 import {
   KeyringData,
   formatKeyringFromCopy,
@@ -24,7 +24,10 @@ import { log } from "../util/log";
 import { Err } from "../util/errors";
 
 export interface RecoveryCandidate {
-  file: TFile;
+  /** display path: the live note, or the backup's original note name */
+  path: string;
+  /** set when the candidate comes from the plugin's backup dir, not the vault */
+  backupPath?: string;
   envelope: NoteEnvelope;
   keyCopy: KeyCopy;
 }
@@ -37,6 +40,8 @@ export interface RecoveryResult {
   vaultId: string;
   /** which slot the supplied secret matched */
   slot: string;
+  /** set when the candidate came from a backup: the keyring needs a live home */
+  backupPath?: string;
 }
 
 export class VaultRecoveryService {
@@ -47,7 +52,12 @@ export class VaultRecoveryService {
     private readonly notes: import("../storage/sealed-note-store").SealedNoteStore,
   ) {}
 
-  /** Find every sealed note that carries a key copy, newest epoch first. */
+  /**
+   * Every sealed source that carries a key copy, newest epoch first: live
+   * vault notes AND the plugin's backup dir. The backup scan is what breaks
+   * the dead loop where the loss guard finds backups but recovery only
+   * looked at live notes and reported "nothing found".
+   */
   async findCandidates(): Promise<RecoveryCandidate[]> {
     const files = this.app.vault.getFiles();
     const out: RecoveryCandidate[] = [];
@@ -62,10 +72,21 @@ export class VaultRecoveryService {
         }
         const envelope = await this.notes.tryReadEnvelope(file);
         if (!envelope?.keys) continue;
-        out.push({ file, envelope, keyCopy: envelope.keys });
+        out.push({ path: file.path, envelope, keyCopy: envelope.keys });
       } catch {
         // An unreadable file is not a recovery candidate; keep looking.
       }
+    }
+
+    for (const backup of await this.notes.listSealedBackups()) {
+      const envelope = parseNoteEnvelope(backup.body);
+      if (!envelope?.keys) continue;
+      out.push({
+        path: backup.name,
+        backupPath: backup.path,
+        envelope,
+        keyCopy: envelope.keys,
+      });
     }
 
     out.sort((a, b) => b.keyCopy.epoch - a.keyCopy.epoch);
@@ -90,12 +111,18 @@ export class VaultRecoveryService {
     // Prove the rebuild is usable before we let the caller persist it.
     const matched = await this.tryUnlock(keyring, secret);
     this.log.info("recovery_rebuilt", {
-      source: candidate.file.path,
+      source: candidate.path,
       epoch: copy.epoch,
       slot: matched,
     });
 
-    return { keyring, source: candidate.file.path, vaultId: copy.vaultId, slot: matched };
+    return {
+      keyring,
+      source: candidate.path,
+      vaultId: copy.vaultId,
+      slot: matched,
+      ...(candidate.backupPath ? { backupPath: candidate.backupPath } : {}),
+    };
   }
 
   private async tryUnlock(keyring: KeyringData, secret: string): Promise<string> {
@@ -123,7 +150,7 @@ export class VaultRecoveryService {
   /** Validate an existing keyring file against a candidate, to pick the right one. */
   async describeCandidate(candidate: RecoveryCandidate): Promise<string> {
     const slots = Object.keys(candidate.keyCopy.slots);
-    return t("recovery.candidateDesc", { path: candidate.file.path, epoch: candidate.keyCopy.epoch, slots: slots.join(" / ") });
+    return t("recovery.candidateDesc", { path: candidate.path, epoch: candidate.keyCopy.epoch, slots: slots.join(" / ") });
   }
 
   static isKeyringPath(path: string): boolean {

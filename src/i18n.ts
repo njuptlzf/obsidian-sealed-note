@@ -62,6 +62,12 @@ const en: Record<string, string> = {
   "notice.copiesFailed": ", {n} failed",
   "notice.keyringRebuilt":
     "Keyring rebuilt from \"{source}\" (generation {epoch}, slot {slot}). All notes can now be opened.",
+  "notice.restoreBackupTitle": "Give the recovered keyring a home",
+  "notice.restoreBackupBody":
+    "The keyring was rebuilt from a backup copy of \"{source}\". Backups live in a hidden folder that sync tools skip and reinstalling the plugin wipes - so the key would only live in memory and vanish on the next restart.\n\nRestore this backup as a private note in the vault? It is written under recovered/ and never overwrites an existing file.",
+  "notice.restoreBackupOk": "Restore as note",
+  "notice.keyringMemoryOnly":
+    "Keyring restored for this session only. It disappears when Obsidian closes - rebuild again and choose \"Restore as note\" to keep it.",
   "notice.passwordChangedFull":
     "Master password updated. Key copies in {n} notes were synced; note contents were not re-encrypted.",
   "notice.passwordChangedPartialNotice":
@@ -220,7 +226,17 @@ const en: Record<string, string> = {
   "settings.status": "Key status",
   "settings.language": "Language",
   "settings.languageDesc": "Interface language",
-  "settings.noKey": "No master password yet. The setup wizard runs when you create your first private note.",
+  // Keyring-loss guard: the boot scan found ciphertext backups but no live
+  // note carries the key copy (sealed-note-store / main.ts guardLostKeyring).
+  "guard.lostTitle": "Your encrypted notes look lost",
+  "guard.lostBody":
+    "The plugin found encrypted backup copies of your private notes, but no note in this vault still carries the key. Until the keyring is rebuilt from one of those copies, any new encrypted note or private block would be written under a brand-NEW key, and the old notes could never be decrypted again.\n\nCancel, then use \"Rebuild keyring from note\" in settings - the offline decrypt tool cannot rebuild the in-vault keyring, so do it here. Do not keep writing private content until this is resolved.",
+  "guard.lostOk": "I understand - continue anyway",
+  "guard.lostBootNotice":
+    "Sealed backups were found but this vault carries no key copy: the keyring is missing. Use \"Rebuild keyring from note\" in settings BEFORE creating new private content - a fresh key would strand the old notes.",
+  "guard.lostAckNotice":
+    "Acknowledged for this session. Every new private note or encrypted block will remind you until the keyring is rebuilt.",
+  "settings.noKey": "No decryption mode configured yet. The setup wizard runs when you create your first private note or encrypted block.",
   "settings.setupNow": "Set up now",
   "settings.password": "Master password",
   "settings.recovery": "Recovery key",
@@ -260,7 +276,6 @@ const en: Record<string, string> = {
   "settings.showBadges": "Show inline ciphertext badges",
   "settings.showBadgesDesc": "Render sn1.… as a 🔒 pill instead of raw ciphertext in reading view.",
   "settings.blockHelpTitle": "Private blocks — quick guide",
-  "settings.blockHelpAliases": "encrypted_txt, sn1, private block, inline block, sealed block",
   "settings.blockHelp1": "Write: in any normal note, type a fenced block with plaintext inside — ```encrypted_txt (aliases: txt_encrypted, sealed). Or select text → right-click / command palette → \"Encrypt selection (as block)\" to seal immediately.",
   "settings.blockHelp2": "Sealing: plaintext blocks are encrypted into sn1. ciphertext in place when you leave the note — switch note/tab, window blur, open settings, switch to reading view, close the tab. Same timing as \"When an unlocked note re-locks\" below. Unlocked this session = silent; otherwise you are asked once. Cancelling deletes nothing: the block stays plaintext and the status bar keeps a ⚠ warning.",
   "settings.blockHelp3": "Reading view: an unsealed block shows 🔓 with an \"Encrypt this block\" button — click it to seal on demand. A sealed block shows 🔒; click it to decrypt on screen only, the file always keeps ciphertext.",
@@ -282,7 +297,7 @@ const en: Record<string, string> = {
   "settings.lockAllDesc": "Immediately clear every key from memory.",
 
   // ---- misc / errors ----
-  "error.notInit": "No master password yet. Complete setup first",
+  "error.notInit": "No decryption mode configured yet. Complete setup first",
   "error.badEnvelope": "Not a valid encrypted note, or damaged by another tool",
   "error.keyringMissing": "Keyring not found",
   "error.wrongSecret": "Incorrect key",
@@ -383,6 +398,9 @@ const en: Record<string, string> = {
   "settings.securityLong": "The master password is never stored or synced, so it cannot be recovered - any tool claiming otherwise is lying. Use the recovery key to reset it and your notes stay intact. Lose both and the data is gone.",
   "settings.offlineName": "Offline decryption tool",
   "settings.offlineDesc2": "A single-file decrypt.html lives in the plugin directory, usable directly in a browser.",
+  "settings.offlineOpen": "Open tool",
+  "settings.offlineOpenFolder": "Open folder",
+  "settings.offlineOpenFailed": "Could not open the tool. Its path:",
   "settings.info": "Info",
   "settings.infoBody": "The offline tool is tools/decrypt.html in the plugin directory; open it in a browser.",
   "common.lock": "Lock",
@@ -443,6 +461,12 @@ const zh: Record<string, string> = {
   "notice.copiesWithout": "，{n} 篇是旧格式、没有密钥副本",
   "notice.copiesFailed": "，{n} 篇失败",
   "notice.keyringRebuilt": "密钥库已从「{source}」重建（第 {epoch} 代，匹配 {slot} 槽）。现在可以打开所有笔记了。",
+  "notice.restoreBackupTitle": "给恢复的密钥库一个家",
+  "notice.restoreBackupBody":
+    "密钥库已从「{source}」的备份副本重建。备份存放在隐藏目录里——同步工具会跳过它，重装插件会清掉它——不处理的话，这把钥匙只活在内存里，Obsidian 一重启就又没了。\n\n要把这份备份恢复成库里的私密笔记吗？会写到 recovered/ 目录下，绝不覆盖已有文件。",
+  "notice.restoreBackupOk": "恢复为笔记",
+  "notice.keyringMemoryOnly":
+    "密钥库仅在本次会话内恢复。关闭 Obsidian 后会再次丢失——请重新执行恢复并选择「恢复为笔记」以持久保存。",
   "notice.passwordChangedFull": "主密码已更新。{n} 篇笔记的密钥副本已同步，笔记内容未重新加密。",
   "notice.passwordChangedPartialNotice": "主密码已更新，但 {n} 篇笔记的副本刷新失败。笔记仍可用新密码打开；请重跑「刷新所有加密笔记里的密钥副本」。",
   "notice.plainCopyCreated": "已创建明文副本：{path}",
@@ -595,7 +619,16 @@ const zh: Record<string, string> = {
   "settings.status": "密钥状态",
   "settings.language": "界面语言",
   "settings.languageDesc": "选择插件界面的显示语言",
-  "settings.noKey": "还没有设置主密码。创建第一篇隐私笔记时会引导你完成设置。",
+  // Keyring-loss guard: mirror of the English guard.* keys above.
+  "guard.lostTitle": "你的加密笔记可能已丢失密钥",
+  "guard.lostBody":
+    "插件找到了你私密笔记的加密备份，但这个保管库里已经没有任何笔记携带密钥。在完成「从笔记恢复密钥库」之前，任何新建的私密笔记或私密块都会写入一把全新的钥匙，而旧笔记将永远无法解密。\n\n请先取消，然后到设置页使用「从笔记恢复密钥库」——离线解密工具无法重建库内密钥，必须在这里完成。问题解决前请不要继续写入私密内容。",
+  "guard.lostOk": "我已了解，仍然继续",
+  "guard.lostBootNotice":
+    "发现了加密备份，但当前保管库里没有任何笔记携带密钥：密钥库已丢失。在创建新的私密内容之前，请先用设置页的「从笔记恢复密钥库」重建——新建的钥匙会让旧笔记永远解不开。",
+  "guard.lostAckNotice":
+    "本次会话内已确认。在重建密钥库之前，每次新建私密笔记或加密块都会再次提醒你。",
+  "settings.noKey": "还没有配置解密模式。创建第一篇隐私笔记或加密块时会引导你完成设置。",
   "settings.setupNow": "立即设置",
   "settings.password": "主密码",
   "settings.recovery": "恢复密钥",
@@ -633,7 +666,6 @@ const zh: Record<string, string> = {
   "settings.showBadges": "显示行内密文标记",
   "settings.showBadgesDesc": "在阅读视图里把 `sn1.…` 显示成 🔒 密文，而不是一长串乱码。",
   "settings.blockHelpTitle": "私密块用法速览",
-  "settings.blockHelpAliases": "encrypted_txt, sn1, 私密块, 加密块, 内嵌加密块, inline block, sealed block",
   "settings.blockHelp1": "怎么写：在任意普通笔记里写一个围栏代码块，内容直接放明文——```encrypted_txt（别名：txt_encrypted、sealed）。或者选中文字 → 右键 / 命令面板 →「加密所选内容（为加密块）」，立即封存，不必等离开时机。",
   "settings.blockHelp2": "何时封存：明文块会在你离开笔记时原地加密成 sn1. 密文——切换笔记/标签、窗口失焦、打开设置、切到阅读视图、关闭标签，与下方「加锁时机」同档。本次会话已解锁过则静默封存，否则弹一次密码。取消不会删除内容：块保持明文，状态栏持续显示 ⚠ 警告，下次回来再问。",
   "settings.blockHelp3": "阅读视图：未封存的块显示 🔓 并带「立即加密此块」按钮，随时可点；已封存的块显示 🔒，点击只在屏幕上解密，文件里永远是密文。",
@@ -655,7 +687,7 @@ const zh: Record<string, string> = {
   "settings.lockAllDesc": "立刻清空内存里的所有密钥。",
 
   // ---- misc / errors ----
-  "error.notInit": "还没有设置主密码，请先完成初始化",
+  "error.notInit": "还没有配置解密模式，请先完成初始化",
   "error.badEnvelope": "文件不是有效的加密笔记，或已被其他工具破坏",
   "error.keyringMissing": "找不到密钥库，无法读取加密笔记",
   "error.wrongSecret": "密钥不正确",
@@ -754,8 +786,11 @@ const zh: Record<string, string> = {
   "settings.totpHintA": "换电脑时：在你的验证器 App 里导出 otpauth:// 链接，下次解锁时粘贴即可。 ",
   "settings.totpHintB": "忘记主密码时用恢复密钥重设；恢复密钥与验证器种子是两条独立的路。",
   "settings.securityLong": "主密码不会保存在任何设备上，也不会被同步，因此无法被找回——任何声称能找回密码的工具都在骗你。忘记密码时，用恢复密钥重设主密码即可，笔记不会丢失。恢复密钥也丢了，数据就永久无法解密。",
-  "settings.offlineName": "导出离线解密工具",
-  "settings.offlineDesc2": "保存一份 decrypt.html，在没有 Obsidian 的机器上也能解密笔记。（v1.1 提供）",
+  "settings.offlineName": "离线解密工具",
+  "settings.offlineDesc2": "插件目录里有单文件 tools/decrypt.html，在没有 Obsidian 的机器上用浏览器打开即可解密笔记。",
+  "settings.offlineOpen": "打开工具",
+  "settings.offlineOpenFolder": "打开所在目录",
+  "settings.offlineOpenFailed": "无法打开工具，其路径为：",
   "settings.info": "说明",
   "settings.infoBody": "离线解密工具位于插件目录 tools/decrypt.html，可直接用浏览器打开。",
   "common.lock": "锁定",

@@ -50,3 +50,15 @@ export interface WorkspaceInternals {
 export interface CodedError {
   code?: string;
 }
+
+/**
+ * Electron's shell module, reached only through a require() that sits behind
+ * a Platform.isDesktopApp guard (the mobile app has neither Electron nor a
+ * file manager). Both methods are desktop-only OS integrations.
+ */
+export interface ElectronShell {
+  /** Opens a path with the OS default handler; returns "" or an error string. */
+  openPath(path: string): Promise<string>;
+  /** Reveals a file in the system file manager. */
+  showItemInFolder(fullPath: string): void;
+}

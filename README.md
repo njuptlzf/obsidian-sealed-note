@@ -102,7 +102,7 @@ Settings → Sealed Note → **When an unlocked note re-locks**:
 
 ### Private blocks (inline encrypted blocks)
 
-Write plaintext in a fenced block in any normal note (the settings page carries the same quick guide under *Notes* — search "private block" to find it):
+Write plaintext in a fenced block in any normal note (the settings page carries the same quick guide under *Notes*):
 
 ````markdown
 ```encrypted_txt
