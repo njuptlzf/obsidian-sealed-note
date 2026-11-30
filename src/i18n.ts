@@ -62,12 +62,13 @@ const en: Record<string, string> = {
   "notice.copiesFailed": ", {n} failed",
   "notice.keyringRebuilt":
     "Keyring rebuilt from \"{source}\" (generation {epoch}, slot {slot}). All notes can now be opened.",
-  "notice.restoreBackupTitle": "Give the recovered keyring a home",
-  "notice.restoreBackupBody":
-    "The keyring was rebuilt from a backup copy of \"{source}\". Backups live in a hidden folder that sync tools skip and reinstalling the plugin wipes - so the key would only live in memory and vanish on the next restart.\n\nRestore this backup as a private note in the vault? It is written under recovered/ and never overwrites an existing file.",
-  "notice.restoreBackupOk": "Restore as note",
   "notice.keyringMemoryOnly":
     "Keyring restored for this session only. It disappears when Obsidian closes - rebuild again and choose \"Restore as note\" to keep it.",
+  "notice.resealTitle": "Put the leftover plaintext back under lock",
+  "notice.resealBody":
+    "These notes were still plaintext from an interrupted lock or a quit while unlocked:\n\n{paths}\n\nRe-encrypt them now with the recovered key? Their current text is kept exactly as it is - it is only written back as ciphertext.",
+  "notice.resealOk": "Re-encrypt {n} note(s)",
+  "notice.backupRestoredAsNote": "The recovered key copy was written into a new private note: {path}",
   "notice.passwordChangedFull":
     "Master password updated. Key copies in {n} notes were synced; note contents were not re-encrypted.",
   "notice.passwordChangedPartialNotice":
@@ -463,12 +464,13 @@ const zh: Record<string, string> = {
   "notice.copiesWithout": "，{n} 篇是旧格式、没有密钥副本",
   "notice.copiesFailed": "，{n} 篇失败",
   "notice.keyringRebuilt": "密钥库已从「{source}」重建（第 {epoch} 代，匹配 {slot} 槽）。现在可以打开所有笔记了。",
-  "notice.restoreBackupTitle": "给恢复的密钥库一个家",
-  "notice.restoreBackupBody":
-    "密钥库已从「{source}」的备份副本重建。备份存放在隐藏目录里——同步工具会跳过它，重装插件会清掉它——不处理的话，这把钥匙只活在内存里，Obsidian 一重启就又没了。\n\n要把这份备份恢复成库里的私密笔记吗？会写到 recovered/ 目录下，绝不覆盖已有文件。",
-  "notice.restoreBackupOk": "恢复为笔记",
   "notice.keyringMemoryOnly":
     "密钥库仅在本次会话内恢复。关闭 Obsidian 后会再次丢失——请重新执行恢复并选择「恢复为笔记」以持久保存。",
+  "notice.resealTitle": "把遗留的明文重新锁起来",
+  "notice.resealBody":
+    "以下笔记因加锁被打断或解锁状态下退出，正文仍是明文：\n\n{paths}\n\n现在用恢复的密钥重新加密它们吗？正文内容原样保留，只是写回为密文。",
+  "notice.resealOk": "重新加密 {n} 篇",
+  "notice.backupRestoredAsNote": "恢复的密钥副本已写入新的私密笔记：{path}",
   "notice.passwordChangedFull": "主密码已更新。{n} 篇笔记的密钥副本已同步，笔记内容未重新加密。",
   "notice.passwordChangedPartialNotice": "主密码已更新，但 {n} 篇笔记的副本刷新失败。笔记仍可用新密码打开；请重跑「刷新所有加密笔记里的密钥副本」。",
   "notice.plainCopyCreated": "已创建明文副本：{path}",

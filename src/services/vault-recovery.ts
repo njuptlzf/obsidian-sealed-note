@@ -34,6 +34,8 @@ export interface RecoveryCandidate {
 
 export interface RecoveryResult {
   keyring: KeyringData;
+  /** the data key the supplied secret unwrapped; re-seals the leftover plaintext */
+  dek: Uint8Array;
   /** the note we recovered from */
   source: string;
   /** vault id taken from the key copy */
@@ -109,37 +111,39 @@ export class VaultRecoveryService {
     const keyring: KeyringData = formatKeyringFromCopy(copy);
 
     // Prove the rebuild is usable before we let the caller persist it.
-    const matched = await this.tryUnlock(keyring, secret);
+    const unlocked = await this.tryUnlock(keyring, secret);
     this.log.info("recovery_rebuilt", {
       source: candidate.path,
       epoch: copy.epoch,
-      slot: matched,
+      slot: unlocked.slot,
     });
 
     return {
       keyring,
+      dek: unlocked.dek,
       source: candidate.path,
       vaultId: copy.vaultId,
-      slot: matched,
+      slot: unlocked.slot,
       ...(candidate.backupPath ? { backupPath: candidate.backupPath } : {}),
     };
   }
 
-  private async tryUnlock(keyring: KeyringData, secret: string): Promise<string> {
+  private async tryUnlock(
+    keyring: KeyringData,
+    secret: string,
+  ): Promise<{ slot: string; dek: Uint8Array }> {
     // Try recovery formatting first (the literal secret we hand the user), then
     // the password slot. Both are cheap enough to attempt on a single note.
     if (keyring.slots.recovery) {
       try {
-        await unlockWithRecovery(keyring, secret);
-        return "recovery";
+        return { slot: "recovery", dek: await unlockWithRecovery(keyring, secret) };
       } catch {
         /* try the next slot */
       }
     }
     if (keyring.slots.password) {
       try {
-        await unlockWithPassword(keyring, secret);
-        return "password";
+        return { slot: "password", dek: await unlockWithPassword(keyring, secret) };
       } catch {
         /* fall through */
       }

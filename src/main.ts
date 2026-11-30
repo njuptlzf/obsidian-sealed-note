@@ -38,14 +38,14 @@ import { generateRecoveryKey } from "./core/recovery";
 import { createKeyring, createKeyringWithoutPassword, formatKeyringFromCopy, keyFingerprint, newVaultId, SLOT_PASSWORD, SLOT_TOTP, SLOT_PASSWORD_TOTP, SLOT_RECOVERY, KeyringData, setSlot } from "./core/keyring";
 import { describeError, Err, SealedNoteError } from "./util/errors";
 import { log, setLogLevel } from "./util/log";
-import { findUnsealedBlocks } from "./core/format";
+import { findUnsealedBlocks, looksLikeNoteEnvelope } from "./core/format";
 import { TotpSetupModal } from "./ui/totp-modal";
 import { CandidatePickerModal, SecretPromptModal } from "./ui/recovery-modals";
 import { UnlockModeModal, PasswordPromptModal } from "./ui/mode-modals";
 import { sealWithDevice } from "./core/device";
 import { SeedImportModal } from "./ui/seed-import-modal";
 import { VaultRecoveryService } from "./services/vault-recovery";
-import type { RecoveryCandidate } from "./services/vault-recovery";
+import type { RecoveryCandidate, RecoveryResult } from "./services/vault-recovery";
 import { KeyCopyRefreshService } from "./services/key-copy-refresh";
 import { NameModal } from "./ui/name-modal";
 import { BusyOverlay } from "./ui/busy";
@@ -1230,6 +1230,9 @@ export default class SealedNotePlugin extends Plugin {
       // Reveal the (empty) body in place and open the native editor, exactly
       // like Obsidian's own "new note". No working copy, no second prompt.
       await this.revealBlank(file);
+      // A new note is born revealed: journal it like any other unlock so a
+      // crash before the first re-seal still leaves the next boot a trace.
+      await this.notes.markRevealed(file.path);
       await this.showAsMarkdown(file.path);
       this.rememberLeafFor(file.path);
       // The tab switch fires active-leaf-change; make sure the create itself
@@ -1380,6 +1383,10 @@ export default class SealedNotePlugin extends Plugin {
         }
       });
       this.sessions.put(noteFile.path, dek, "unlock", sessionKr ?? undefined);
+      // Journal the unlocked state right away: from here until re-seal the
+      // body is plaintext, and a crash in this window must leave a trace the
+      // next boot can recognise (transient revealed.json, deleted on re-seal).
+      await this.notes.markRevealed(noteFile.path);
       await this.showAsMarkdown(noteFile.path);
       this.rememberLeafFor(noteFile.path);
       this.refreshStatusBar();
@@ -1417,6 +1424,7 @@ export default class SealedNotePlugin extends Plugin {
     await this.markSelfWrite(file.path, () =>
       this.notes.reSealNote(file, dek, kr.vaultId, kr.vaultId, kr),
     );
+    await this.notes.markSealed(file.path);
     // The note is ciphertext again; the dekFor call cached a session for the
     // path, but nothing here is open for editing, so drop it.
     this.sessions.lock(file.path);
@@ -1480,6 +1488,10 @@ export default class SealedNotePlugin extends Plugin {
       this.vaultIdentifier = kr.vaultId;
 
       await this.markSelfWrite(notePath, () => this.notes.reSealNote(file, dek, kr.vaultId, kr.vaultId, kr));
+      // Ciphertext is on disk: the shadow journal no longer needs this path.
+      // When the last entry goes, the journal file itself is deleted - the
+      // WPS-style temp file disappears with the last open document.
+      await this.notes.markSealed(notePath);
       this.sessions.lock(notePath);
       this.refreshStatusBar();
       this.log.info("note_locked", { note: notePath });
@@ -2203,29 +2215,24 @@ export default class SealedNotePlugin extends Plugin {
     this.unlockService.rememberKeyring(result.keyring);
     this.vaultIdentifier = result.vaultId;
 
-    // A backup candidate has no live home in the vault. Without restoring it
-    // as a note, the rebuilt keyring exists only in memory: the next restart
-    // is "no keyring" again, and the loss guard would loop. Ask first.
-    if (result.backupPath) {
-      const restore = await new Promise<boolean>((resolve) => {
-        new ConfirmModal(
-          this.app,
-          {
-            title: t("notice.restoreBackupTitle"),
-            body: t("notice.restoreBackupBody", { source: result.source }),
-            confirmText: t("notice.restoreBackupOk"),
-          },
-          resolve,
-        ).open();
-      });
-      if (!restore) {
-        // Memory-only: usable this session, gone on restart. Keep the loss
-        // flag set so the guard keeps warning, and say so plainly.
+    // A quit while unlocked leaves the body as plaintext: onunload cannot
+    // await its write. Put those notes back NOW with the key we just
+    // unwrapped - otherwise the vault stays "keyring in memory only" and the
+    // next restart loses the unlock method again.
+    await this.resealLeftoverPlaintext(result);
+
+    // Still no live key source (nothing left to re-seal - the note was
+    // deleted or renamed away): give the key copy a home. A memory-only
+    // outcome is a guaranteed loss on restart, so it is never offered.
+    if (!(await this.keyringStore.exists()) && result.backupPath) {
+      try {
+        const restored = await this.notes.restoreBackupAsNote(result.backupPath);
+        new Notice(t("notice.backupRestoredAsNote", { path: restored }), 12000);
+      } catch (error) {
+        this.log.warn("backup_restore_failed", { error: String(error) });
         new Notice(t("notice.keyringMemoryOnly"), 12000);
-        this.log.info("keyring_rebuilt_memory_only", { source: result.source });
         return;
       }
-      await this.notes.restoreBackupAsNote(result.backupPath);
     }
 
     if (await this.keyringStore.exists()) await this.keyringStore.backupCurrent();
@@ -2240,6 +2247,69 @@ export default class SealedNotePlugin extends Plugin {
     // The vault has a key source again: the loss state is resolved.
     this.lostKeyring = false;
     this.lostKeyringAcked = false;
+  }
+
+  /**
+   * Re-seal plaintext left behind by a quit or crash, using a recovered DEK.
+   *
+   * Targets: journal entries (definitely private) and, when the key came from
+   * a backup, the plaintext note whose flattened path matches that backup's
+   * name (path -> name replaces "/" with "_", which is lossy, so only an
+   * unambiguous single match counts). One confirmation, because a wrong guess
+   * would encrypt a note the user considers ordinary.
+   */
+  private async resealLeftoverPlaintext(result: RecoveryResult): Promise<void> {
+    const targets = this.collectResealTargets(result);
+    if (targets.size === 0) return;
+
+    const proceed = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: t("notice.resealTitle"),
+          body: t("notice.resealBody", {
+            n: targets.size,
+            paths: [...targets.keys()].map((p) => `- ${p}`).join("\n"),
+          }),
+          confirmText: t("notice.resealOk"),
+        },
+        resolve,
+      ).open();
+    });
+    if (!proceed) return;
+
+    for (const file of targets.values()) {
+      try {
+        const raw = await this.app.vault.read(file);
+        if (looksLikeNoteEnvelope(raw)) {
+          // Already an envelope (a sync client restored it meanwhile).
+          await this.notes.markSealed(file.path);
+          continue;
+        }
+        await this.notes.writePlaintext(file, result.dek, result.vaultId, result.vaultId, raw, result.keyring);
+        await this.notes.markSealed(file.path);
+        this.log.info("plaintext_resealed_after_recovery", { path: file.path });
+      } catch (error) {
+        this.log.warn("plaintext_reseal_failed", { path: file.path, error: String(error) });
+      }
+    }
+    this.refreshStatusBar();
+  }
+
+  /** Plaintext notes a recovery should re-seal (see resealLeftoverPlaintext). */
+  private collectResealTargets(result: RecoveryResult): Map<string, TFile> {
+    const targets = new Map<string, TFile>();
+    for (const path of this.notes.revealedNotePaths()) {
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (file instanceof TFile) targets.set(file.path, file);
+    }
+    if (result.backupPath) {
+      const flattened = this.app.vault
+        .getMarkdownFiles()
+        .filter((f) => f.path.replace(/\//g, "_") === result.source && !this.notes.isSealedPath(f.path));
+      if (flattened.length === 1) targets.set(flattened[0].path, flattened[0]);
+    }
+    return targets;
   }
 
   /**

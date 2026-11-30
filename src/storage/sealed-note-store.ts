@@ -53,6 +53,16 @@ export class SealedNoteStore {
    * the source of truth remains the envelope in each note.
    */
   private readonly vaultPaths = new Set<string>();
+  /**
+   * Paths whose body is CURRENTLY plaintext and still belongs to a private
+   * note - i.e. notes that were unlocked and not yet re-sealed. Persisted as
+   * a transient journal (revealed.json) that exists ONLY while entries
+   * remain: unlock writes it, re-seal removes it, a clean run deletes it.
+   * The steady state leaves no plugin-side file behind; only the crash
+   * window (plaintext on disk, hooks never ran) keeps the journal alive so
+   * the next boot can recognise and offer to re-seal those notes.
+   */
+  private readonly revealedPaths = new Set<string>();
 
   constructor(
     private readonly app: App,
@@ -65,32 +75,39 @@ export class SealedNoteStore {
     return this.vaultPaths.has(path) || path.toLowerCase().endsWith(`.${SEALED_EXTENSION}`);
   }
 
-  /** Path of the persisted registry, inside the plugin's own (hidden) dir. */
-  private get vaultIndexPath(): string {
+  /** Leftover of the removed permanent index, cleaned up once at boot. */
+  private get legacyIndexPath(): string {
     return normalizePath(`${this.pluginDir}/vault-notes.json`);
   }
 
+  /** Path of the transient re-seal journal, inside the plugin's own dir. */
+  private get revealedJournalPath(): string {
+    return normalizePath(`${this.pluginDir}/revealed.json`);
+  }
+
   /**
-   * Rebuild the registry at startup from two sources: the persisted list (which
-   * keeps a note recognised even after a crash left its body as plaintext) and
-   * a content scan (which catches notes added by sync while Obsidian was off).
-   * Entries whose file no longer exists are pruned.
+   * Rebuild the registry at startup. Locked notes are found by content scan
+   * (the envelope in the body is the only truth about identity); notes left
+   * revealed by a crash are found through the transient journal. Stale
+   * journal entries (file gone, or re-sealed meanwhile) are pruned, and an
+   * empty journal means the file is deleted outright.
    */
   async refreshVaultPaths(): Promise<void> {
     this.vaultPaths.clear();
+    this.revealedPaths.clear();
+    // Older builds persisted a permanent path index here; delete it once.
     try {
-      const index = await this.app.vault.adapter.read(this.vaultIndexPath);
-      const paths: unknown = JSON.parse(index) as unknown;
-      if (Array.isArray(paths)) {
-        for (const p of paths) {
-          if (typeof p === "string" && this.app.vault.getAbstractFileByPath(p)) {
-            this.vaultPaths.add(p);
-          }
-        }
+      if (await this.app.vault.adapter.exists(this.legacyIndexPath)) {
+        await this.app.vault.adapter.remove(this.legacyIndexPath);
+        this.log.info("legacy_index_removed", {});
       }
     } catch {
-      // No index yet (first run) or corrupt: the content scan below rebuilds it.
+      /* best effort */
     }
+    // The journal is deliberately loaded before the scan: revealed notes have
+    // no envelope, so the scan alone can never see them.
+    const journal = new Set(await this.loadRevealedJournal());
+    let revealed = 0;
     for (const file of this.app.vault.getMarkdownFiles()) {
       if (file.path.toLowerCase().endsWith(`.${SEALED_EXTENSION}`)) {
         this.vaultPaths.add(file.path);
@@ -98,45 +115,86 @@ export class SealedNoteStore {
       }
       try {
         const raw = await this.app.vault.cachedRead(file);
-        if (looksLikeNoteEnvelope(raw)) this.vaultPaths.add(file.path);
+        if (looksLikeNoteEnvelope(raw)) {
+          this.vaultPaths.add(file.path);
+          continue;
+        }
+        // Plaintext body: only the journal can vouch for it.
+        if (journal.has(file.path)) {
+          this.vaultPaths.add(file.path);
+          this.revealedPaths.add(file.path);
+          revealed++;
+        }
       } catch {
         // unreadable file: leave it out, it cannot be opened either
       }
     }
-    await this.persistVaultPaths();
+    await this.persistRevealedJournal();
     // files/count make boot-time cache races visible: if `files` is much
     // larger than what produced `count`, reads came back empty during onload.
     this.log.info("vault_paths_scanned", {
       count: this.vaultPaths.size,
       files: this.app.vault.getMarkdownFiles().length,
+      revealed,
     });
   }
 
-  /** Persist the registry so arbitrary-named notes survive a crash while revealed. */
-  private persistVaultPaths(): Promise<void> {
-    // Serialize through the same per-path chain used for note bodies: a boot
-    // scan and a later markSealed() must not land their index writes out of
-    // order (a stale empty index would lose the newly registered path).
-    return this.chainWrite(this.vaultIndexPath, async () => {
+  /** Read the transient journal; missing or corrupt yields an empty list. */
+  private async loadRevealedJournal(): Promise<string[]> {
+    try {
+      const raw = await this.app.vault.adapter.read(this.revealedJournalPath);
+      const paths: unknown = JSON.parse(raw) as unknown;
+      if (!Array.isArray(paths)) return [];
+      return paths.filter((p): p is string => typeof p === "string");
+    } catch {
+      return []; // no journal: steady state, nothing is revealed
+    }
+  }
+
+  /**
+   * Write the journal through the per-path chain. Empty set deletes the file:
+   * the steady state leaves no plugin-side file behind.
+   */
+  private persistRevealedJournal(): Promise<void> {
+    return this.chainWrite(this.revealedJournalPath, async () => {
       try {
+        if (this.revealedPaths.size === 0) {
+          await this.app.vault.adapter.remove(this.revealedJournalPath).catch(() => undefined);
+          return;
+        }
         const dir = this.pluginDir;
         if (dir && !(await this.app.vault.adapter.exists(dir))) {
           await this.app.vault.adapter.mkdir(dir);
         }
         await this.app.vault.adapter.write(
-          this.vaultIndexPath,
-          JSON.stringify([...this.vaultPaths].sort(), null, 2),
+          this.revealedJournalPath,
+          JSON.stringify([...this.revealedPaths].sort(), null, 2),
         );
       } catch (error) {
-        this.log.warn("vault_index_write_failed", { error: String(error) });
+        this.log.warn("revealed_journal_write_failed", { error: String(error) });
       }
     });
   }
 
+  /** A note's body became plaintext (unlock). Journal it for crash safety. */
+  async markRevealed(path: string): Promise<void> {
+    if (!this.vaultPaths.has(path)) {
+      // Revealing requires a previous envelope; register defensively anyway
+      // so isSealedPath stays synchronous-correct during the unlocked window.
+      this.vaultPaths.add(path);
+    }
+    this.revealedPaths.add(path);
+    await this.persistRevealedJournal();
+  }
+
   /** Register a path after sealing a note in place. Awaited by create(). */
-  markSealed(path: string): Promise<void> {
+  async markSealed(path: string): Promise<void> {
     this.vaultPaths.add(path);
-    return this.persistVaultPaths();
+    if (this.revealedPaths.delete(path)) {
+      // Only rewrite when the journal actually changed: create() and backup
+      // restore call this for notes that were never revealed.
+      await this.persistRevealedJournal();
+    }
   }
 
   /**
@@ -166,6 +224,15 @@ export class SealedNoteStore {
   /** Every known vault note path. */
   vaultNotePaths(): string[] {
     return [...this.vaultPaths];
+  }
+
+  /**
+   * Paths the journal says are private notes currently sitting in plaintext
+   * (a quit or crash interrupted the re-seal). The keyring has no live source
+   * while these exist, so recovery uses the list to put them back.
+   */
+  revealedNotePaths(): string[] {
+    return [...this.revealedPaths];
   }
 
   /**
@@ -239,20 +306,27 @@ export class SealedNoteStore {
   }
 
   /** Drop a path when a note is deleted or permanently unlocked. */
-  unmarkSealed(path: string): Promise<void> {
-    this.vaultPaths.delete(path);
-    return this.persistVaultPaths();
+  async unmarkSealed(path: string): Promise<void> {
+    const changed = this.vaultPaths.delete(path);
+    if (this.revealedPaths.delete(path)) await this.persistRevealedJournal();
+    if (!changed) {
+      this.log.warn("unmark_unknown_path", { path });
+    }
   }
 
   /**
-   * Carry registry membership across a user rename. Only when the old path
-   * was registered: a plain note renamed to bar.md must not become a vault
-   * note, and a demoted note must stay demoted.
+   * Carry registry and journal membership across a user rename. Only when the
+   * old path was registered: a plain note renamed to bar.md must not become a
+   * vault note, and a demoted note must stay demoted.
    */
   renameVaultPath(oldPath: string, newPath: string): Promise<void> {
     const was = this.vaultPaths.delete(oldPath);
     if (was) this.vaultPaths.add(newPath);
-    return this.persistVaultPaths();
+    if (this.revealedPaths.delete(oldPath)) {
+      this.revealedPaths.add(newPath);
+      return this.persistRevealedJournal();
+    }
+    return Promise.resolve();
   }
 
   /** Every locked note carries a key copy in its own body. */

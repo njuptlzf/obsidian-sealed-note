@@ -72,7 +72,7 @@ TOTP-only works from day one — no master password needed. The recovery key is 
 ### Private notes (whole-note encryption)
 
 1. Create a note via the ribbon icon or the command palette, **or** right-click any existing Markdown note → *Lock this document in place*. New notes get `.sealed.md` from the wizard; notes locked in place keep their original filename. The key is verified **before** anything changes; cancel creates nothing.
-   - **Renaming and moving are safe** — the ciphertext is inside the file itself, so nothing can be separated from it. Locked notes are recognised by their envelope content and a small local index, not by their filename; renaming does not change the name you chose.
+   - **Renaming and moving are safe** — the ciphertext is inside the file itself, so nothing can be separated from it. Locked notes are recognised by their envelope content alone, not by their filename, and no local state file is kept; renaming does not change the name you chose.
 2. Opening a locked note shows the ciphertext in the native editor. Reading view shows a **locked card** (🔒 *This note is encrypted*) instead of a blank page. Double-click the card or choose **Unlock and edit** from the file menu; the credential prompt happens only when you choose to unlock.
 3. Unlock replaces the body with **bare plaintext**: no ID comment, no annotation, nothing to maintain. Source mode, live preview, immersive mode and every editor command work as usual.
 4. **When it locks is decided by the lock policy** (table below). Locking encrypts the latest content and replaces the very same body with the envelope, then drops the key from memory. Obsidian's own autosave handles the plaintext while you edit; there is no second file to sync.
