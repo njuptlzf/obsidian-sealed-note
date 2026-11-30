@@ -236,6 +236,8 @@ const en: Record<string, string> = {
     "Sealed backups were found but this vault carries no key copy: the keyring is missing. Use \"Rebuild keyring from note\" in settings BEFORE creating new private content - a fresh key would strand the old notes.",
   "guard.lostAckNotice":
     "Acknowledged for this session. Every new private note or encrypted block will remind you until the keyring is rebuilt.",
+  "guard.lostHealedNotice":
+    "The keyring is healthy again - a key-bearing note was found. The earlier \"keyring lost\" warning was a startup race and can be ignored.",
   "settings.noKey": "No decryption mode configured yet. The setup wizard runs when you create your first private note or encrypted block.",
   "settings.setupNow": "Set up now",
   "settings.password": "Master password",
@@ -628,6 +630,8 @@ const zh: Record<string, string> = {
     "发现了加密备份，但当前保管库里没有任何笔记携带密钥：密钥库已丢失。在创建新的私密内容之前，请先用设置页的「从笔记恢复密钥库」重建——新建的钥匙会让旧笔记永远解不开。",
   "guard.lostAckNotice":
     "本次会话内已确认。在重建密钥库之前，每次新建私密笔记或加密块都会再次提醒你。",
+  "guard.lostHealedNotice":
+    "密钥库已恢复正常——找到了携带密钥的笔记。此前「密钥库丢失」的警告是启动竞态，可以忽略。",
   "settings.noKey": "还没有配置解密模式。创建第一篇隐私笔记或加密块时会引导你完成设置。",
   "settings.setupNow": "立即设置",
   "settings.password": "主密码",

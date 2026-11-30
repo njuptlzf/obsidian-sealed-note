@@ -187,12 +187,6 @@
 }
 
 /* File-explorer badge: a small padlock before the name of every vault note. */
-.sealed-nav-lock {
-  margin-right: 0.35em;
-  font-size: 0.85em;
-  opacity: 0.85;
-}
-
 /* A sealed note's body is an HTML comment, so reading view would otherwise be
    blank. The postprocessor replaces it with this card: visible proof that the
    note is locked, plus an explicit unlock action. */

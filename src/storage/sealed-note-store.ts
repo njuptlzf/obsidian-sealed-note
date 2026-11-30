@@ -104,7 +104,12 @@ export class SealedNoteStore {
       }
     }
     await this.persistVaultPaths();
-    this.log.info("vault_paths_scanned", { count: this.vaultPaths.size });
+    // files/count make boot-time cache races visible: if `files` is much
+    // larger than what produced `count`, reads came back empty during onload.
+    this.log.info("vault_paths_scanned", {
+      count: this.vaultPaths.size,
+      files: this.app.vault.getMarkdownFiles().length,
+    });
   }
 
   /** Persist the registry so arbitrary-named notes survive a crash while revealed. */
@@ -158,7 +163,7 @@ export class SealedNoteStore {
     return true;
   }
 
-  /** Every known vault note path, for the file-explorer badges. */
+  /** Every known vault note path. */
   vaultNotePaths(): string[] {
     return [...this.vaultPaths];
   }

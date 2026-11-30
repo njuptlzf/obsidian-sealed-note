@@ -33,7 +33,6 @@ import { ConfirmModal, RecoveryKeyModal, SetupModal, UnlockModal } from "./ui/mo
 import { registerEncryptedCodeBlocks } from "./inline/codeblock";
 import { registerInlinePayloads } from "./inline/postprocessor";
 import { registerLockedMarker } from "./notes/locked-marker";
-import { applyExplorerBadges } from "./notes/explorer-badges";
 import { ciphertextGuard, openCiphertextSyncWindow, setCiphertextGuardUnlockHandler } from "./editor/ciphertext-guard";
 import { generateRecoveryKey } from "./core/recovery";
 import { createKeyring, createKeyringWithoutPassword, formatKeyringFromCopy, keyFingerprint, newVaultId, SLOT_PASSWORD, SLOT_TOTP, SLOT_PASSWORD_TOTP, SLOT_RECOVERY, KeyringData, setSlot } from "./core/keyring";
@@ -92,6 +91,21 @@ export default class SealedNotePlugin extends Plugin {
   private lostKeyring = false;
   /** the loss warning was acknowledged for this session (per run, not saved) */
   private lostKeyringAcked = false;
+  /**
+   * Grace period before a suspected keyring loss becomes final. Sync plugins
+   * (Remotely Save and friends) rewrite and re-materialise note files right
+   * after boot - exactly when this guard reads them - so a boot race looks
+   * identical to a real loss. Tests shrink this to keep runs fast.
+   */
+  lostRecheckMs = 5000;
+  /**
+   * Delay before the post-layout registry rescan. Plugin onload can run while
+   * the vault's content cache is still warming up: file LISTS are complete,
+   * but per-file reads may return empty bodies, so the boot content scan can
+   * silently miss notes (the persisted index still covers vault notes; half
+   * lock detection is content-only). One settled re-scan closes that gap.
+   */
+  rescanDelayMs = 3000;
   /** note being created + opened by newSealedNote; file-open hook must skip it */
   private creatingNotePath: string | null = null;
   private statusBarEl: HTMLElement | null = null;
@@ -200,6 +214,22 @@ export default class SealedNotePlugin extends Plugin {
     // key is never silently minted over ciphertext the user still owns.
     void this.guard(() => this.detectLostKeyring());
 
+    // Re-run the registry scan after the layout has settled: the onload scan
+    // races the vault's content cache (see rescanDelayMs). Two passes - the
+    // first can still land inside a sync client's rewrite window.
+    this.app.workspace.onLayoutReady?.(() => {
+      for (const delay of [this.rescanDelayMs, this.rescanDelayMs * 3]) {
+        window.setTimeout(() => {
+          void this.guard(async () => {
+            await this.notes.refreshVaultPaths();
+            this.refreshStatusBar();
+            await this.reverifyLostKeyring();
+            this.log.info("vault_paths_rescanned", { delay });
+          });
+        }, delay);
+      }
+    });
+
     // Locked notes are ordinary Markdown files whose body holds the envelope.
     // There is no custom view: opening one shows the ciphertext in the native
     // editor and the user starts an unlock explicitly (menu / reading-view
@@ -247,14 +277,16 @@ export default class SealedNotePlugin extends Plugin {
           return;
         }
         // A modify on an unknown path may be a synced-in or renamed envelope:
-        // content decides. Healing here restores badges and menus without
+        // content decides. Healing here restores menus and identity without
         // waiting for the user to press unlock.
         void this.guard(async () => {
           if (await this.notes.healIdentity(file)) {
-            this.refreshExplorerBadges();
+            await this.reverifyLostKeyring();
             return;
           }
           await this.trackUnsealed(file.path);
+          // A synced-in key-bearing note ends the boot loss race too.
+          await this.reverifyLostKeyring();
         });
       }),
     );
@@ -432,9 +464,39 @@ export default class SealedNotePlugin extends Plugin {
   private async detectLostKeyring(): Promise<void> {
     if (await this.hasKeyring()) return;
     if (!(await this.notes.hasSealedBackups())) return;
+    // Boot-time windows: a sync client rewriting the only key-bearing note, or
+    // the vault content cache still warming, can outlast ONE grace period.
+    // Re-check twice before alarming; later arrivals still heal through
+    // reverifyLostKeyring (rescan + modify events).
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await new Promise((resolve) => window.setTimeout(resolve, this.lostRecheckMs));
+      if (await this.hasKeyring()) {
+        this.log.info("keyring_loss_false_alarm_at_boot", { attempt });
+        return;
+      }
+    }
     this.lostKeyring = true;
-    this.log.warn("keyring_lost_backups_found", {});
+    // Diagnostics for the false-positive class: if this ever fires again, the
+    // counters show which pool looked empty at boot (file list vs registry).
+    this.log.warn("keyring_lost_backups_found", {
+      files: this.app.vault.getFiles().length,
+      registry: this.notes.vaultNotePaths().length,
+    });
     new Notice(t("guard.lostBootNotice"), 15000);
+  }
+
+  /**
+   * A key source that shows up AFTER the loss flag was set clears it again -
+   * the boot warning was a race, and the vault is healthy. Cheap no-op while
+   * the flag is unset.
+   */
+  private async reverifyLostKeyring(): Promise<void> {
+    if (!this.lostKeyring) return;
+    if (!(await this.hasKeyring())) return;
+    this.lostKeyring = false;
+    this.lostKeyringAcked = false;
+    this.log.info("keyring_loss_healed_after_boot", {});
+    new Notice(t("guard.lostHealedNotice"), 8000);
   }
 
   /**
@@ -444,6 +506,12 @@ export default class SealedNotePlugin extends Plugin {
    * a Notice reminder instead of another modal.
    */
   private async confirmFreshKeyring(): Promise<boolean> {
+    // The boot flag can be stale (sync delivered the key source after the
+    // grace period): never gate a healthy vault on it.
+    if (this.lostKeyring && (await this.hasKeyring())) {
+      this.lostKeyring = false;
+      this.log.info("keyring_loss_healed_before_setup", {});
+    }
     if (!this.lostKeyring) return true;
     if (this.lostKeyringAcked) {
       new Notice(t("guard.lostAckNotice"), 10000);
@@ -821,8 +889,6 @@ export default class SealedNotePlugin extends Plugin {
 
   refreshStatusBar(): void {
     if (!this.statusBarEl) return;
-    // Every state change that reaches the status bar also changes badges.
-    this.refreshExplorerBadges();
     const count = this.unlockService.unlockedCount();
     this.statusBarEl.empty();
     if (this.unsealedNotes.size > 0) {
@@ -841,53 +907,6 @@ export default class SealedNotePlugin extends Plugin {
       this.statusBarEl.setText(t("status.unlockedN", { n: count }));
       this.statusBarEl.setAttribute("aria-label", t("status.clickLockAll2"));
     }
-  }
-
-  /**
-   * File-explorer badges: a 🔒 prefix on every vault note, so a locked note
-   * is recognisable before opening it. The explorer is a virtual list - it
-   * re-renders rows on scroll/expand and wipes our spans - so the first
-   * pass also installs a debounced MutationObserver on each explorer root
-   * that re-applies whenever its DOM changes. The registry, not the badge,
-   * is the truth; a missing or restructured explorer must never break the
-   * plugin, hence the whole thing is decoration-only.
-   */
-  refreshExplorerBadges(): void {
-    try {
-      const leaves = this.app.workspace.getLeavesOfType?.("file-explorer") ?? [];
-      const sealed = new Set(this.notes.vaultNotePaths());
-      for (const leaf of leaves) {
-        const root = (leaf.view as unknown as { contentEl?: HTMLElement }).contentEl;
-        if (!root || typeof root.find !== "function") continue;
-        applyExplorerBadges(root, sealed);
-        this.observeExplorer(root);
-      }
-    } catch {
-      // decoration only - never fail an operation over a badge
-    }
-  }
-
-  /** One observer per explorer root; re-created if the view was rebuilt. */
-  private explorerObservers = new WeakMap<object, MutationObserver>();
-
-  private observeExplorer(root: HTMLElement): void {
-    if (this.explorerObservers.has(root)) return;
-    if (typeof MutationObserver === "undefined") return;
-    let timer: number | null = null;
-    const observer = new MutationObserver(() => {
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = null;
-        try {
-          applyExplorerBadges(root, new Set(this.notes.vaultNotePaths()));
-        } catch {
-          /* decoration only */
-        }
-      }, 60);
-    });
-    observer.observe(root, { childList: true, subtree: true });
-    this.explorerObservers.set(root, observer);
-    this.register(() => observer.disconnect());
   }
 
   private registerLockHooks(): void {
@@ -916,10 +935,9 @@ export default class SealedNotePlugin extends Plugin {
         if (!this.notes.isSealedPath(file.path)) {
           // Opening a note whose body is an envelope but whose identity was
           // lost (external rename, missed event): heal before deciding it is
-          // a plain note, so the editor, badges and menus all agree.
+          // a plain note, so the editor and menus agree.
           void this.guard(async () => {
             if (await this.notes.healIdentity(file)) {
-              this.refreshExplorerBadges();
               return;
             }
             await this.trackUnsealed(file.path);
@@ -983,7 +1001,6 @@ export default class SealedNotePlugin extends Plugin {
         this.sweepClosedNoteTabs();
         this.sweepUnsealedClosedTabs();
         void this.guard(() => this.sealReadingView());
-        this.refreshExplorerBadges();
       }),
     );
 
@@ -1318,7 +1335,6 @@ export default class SealedNotePlugin extends Plugin {
         new Notice(t("notice.notSealed"), 6000);
         return;
       }
-      this.refreshExplorerBadges();
     }
     if (this.unlockingNotes.has(noteFile.path)) return;
 
@@ -2011,7 +2027,6 @@ export default class SealedNotePlugin extends Plugin {
     this.unlockedLeaves.delete(finalPath);
     new Notice(t("notice.demoted", { path: finalPath }), 8000);
     this.log.info("note_demoted", { from: file.path, to: finalPath });
-    this.refreshExplorerBadges();
     this.refreshStatusBar();
   }
 

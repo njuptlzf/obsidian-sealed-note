@@ -3103,8 +3103,12 @@ test("a lost keyring gates the setup wizard behind an explicit confirmation", as
   (plugin as any).lostKeyring = true;
   (Modal as any).drive = true;
   try {
+    // confirmFreshKeyring re-verifies the vault (async) before opening the
+    // gate, so give each attempt a tick before grabbing the modal.
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
     // 1) Declining the warning aborts the wizard: no keyring is minted.
     const declined = (plugin as any).confirmFreshKeyring();
+    await settle();
     const modal = harness.registered.modals[harness.registered.modals.length - 1];
     assert.ok(modal, "the gate opened a modal");
     findByText(modal.contentEl, "Cancel")!.click();
@@ -3113,6 +3117,7 @@ test("a lost keyring gates the setup wizard behind an explicit confirmation", as
 
     // 2) Confirming proceeds once, and the session remembers it.
     const accepted = (plugin as any).confirmFreshKeyring();
+    await settle();
     const modal2 = harness.registered.modals[harness.registered.modals.length - 1];
     assert.notEqual(modal2, modal, "the second attempt opens a fresh modal");
     findByText(modal2.contentEl, "I understand - continue anyway")!.click();
@@ -3292,5 +3297,224 @@ test("loss guard and recovery read the same pool", async () => {
   assert.equal((plugin as any).lostKeyring, true, "guard fires");
   const candidates = await plugin.recovery.findCandidates();
   assert.ok(candidates.length >= 1, "recovery sees what the guard saw");
+  plugin.onunload();
+});
+
+/* ---------------- file-explorer badges (removed feature) ----------------- */
+
+test("the file-explorer badge feature is gone: no explorer DOM is touched", async () => {
+  const { plugin, harness } = await boot();
+  plugin.notes.markSealed("life/apikey.md");
+  // The removed feature must leave no trace: no badge pass on explorer leaves,
+  // no MutationObserver attached to any view container.
+  const observerSpy: unknown[] = [];
+  const OriginalObserver = globalThis.MutationObserver;
+  (globalThis as any).MutationObserver = class {
+    constructor(_cb: Function) {}
+    observe(_target: unknown, _opts: unknown) {
+      observerSpy.push(_opts);
+    }
+    disconnect() {}
+  };
+  try {
+    (plugin as any).refreshStatusBar();
+    harness.app.workspace.triggerLayoutChange?.();
+  } finally {
+    (globalThis as any).MutationObserver = OriginalObserver;
+  }
+  assert.equal(observerSpy.length, 0, "no explorer observers are installed anymore");
+  plugin.onunload();
+});
+
+test("boot: a live sealed note with keys is never flagged lost, even with stale backups (user regression)", async () => {
+  // Mirrors the real vault that false-alarmed on every restart: one live
+  // in-place sealed note carrying the key copy, a persisted registry, and a
+  // pile of stale backups from long-deleted notes.
+  const { harness, obsidian } = buildHarness();
+  const { default: PluginClass } = await import("../src/main");
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "a1000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const liveBody = await sealNote(dek, vaultId, vaultId, "real api keys", keyCopyFromKeyringData(keyring));
+  const staleBody = await sealNote(dek, "b2000000-2222-4333-8444-555555555555", "b2000000-2222-4333-8444-555555555555", "old note", keyCopyFromKeyringData(keyring));
+
+  harness.files.set("life/apikey.md", liveBody);
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/vault-notes.json",
+    JSON.stringify(["life/apikey.md"]),
+  );
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/backups/notes/sealed-data_old.sealed.md.2026-11-20T00-00-00-000Z.bak",
+    staleBody,
+  );
+
+  const plugin = new PluginClass();
+  plugin.app = harness.app;
+  plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
+  (plugin as any).lostRecheckMs = 10; // exercise the recheck path, keep the run fast
+  await plugin.onload();
+  // detectLostKeyring is fire-and-forget; let it settle.
+  await new Promise((r) => setTimeout(r, 100));
+
+  assert.equal(await plugin.hasKeyring(), true, "the live note is a key source at boot");
+  assert.equal((plugin as any).lostKeyring, false, "a healthy vault must not flag loss");
+  assert.equal(
+    harness.notices.some((n: string) => /恢复密钥库|Rebuild keyring/i.test(n)),
+    false,
+    "no lost-keyring notice at boot",
+  );
+  plugin.onunload();
+});
+
+test("boot: a genuine keyring loss still warns after the recheck delay", async () => {
+  const { harness } = buildHarness();
+  const { default: PluginClass } = await import("../src/main");
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "c3000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "stranded", keyCopyFromKeyringData(keyring));
+  harness.files.set(
+    ".obsidian/plugins/sealed-note/backups/notes/old.md.2026-11-20T00-00-00-000Z.bak",
+    body,
+  );
+
+  const plugin = new PluginClass();
+  plugin.app = harness.app;
+  plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
+  (plugin as any).lostRecheckMs = 10;
+  await plugin.onload();
+  await new Promise((r) => setTimeout(r, 100));
+
+  assert.equal((plugin as any).lostKeyring, true, "a real loss survives the recheck");
+  assert.equal(
+    harness.notices.some((n: string) => /恢复密钥库|Rebuild keyring/i.test(n)),
+    true,
+    "the warning still fires for a genuine loss",
+  );
+  plugin.onunload();
+});
+
+test("the loss flag self-heals at the setup gate when sync delivered a key source late", async () => {
+  const { plugin, harness } = await boot();
+  (plugin as any).lostKeyring = true; // stale boot flag
+  const modalsBefore = harness.registered.modals.length;
+  // A key source appears (as Remotely Save delivering the note would).
+  await seedInlineKey(plugin);
+  assert.equal(await (plugin as any).confirmFreshKeyring(), true, "healthy vault passes");
+  assert.equal((plugin as any).lostKeyring, false, "the stale flag was cleared");
+  assert.equal(harness.registered.modals.length, modalsBefore, "no confirmation modal");
+  plugin.onunload();
+});
+
+test("a late-arriving key source clears the loss flag with a heal notice", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+
+  const vaultId = "e3000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "delivered late", keyCopyFromKeyringData(keyring));
+  harness.files.set("life/apikey.md", body);
+  await plugin.notes.markSealed("life/apikey.md"); // registry entry, as healIdentity would do
+
+  (plugin as any).lostKeyring = true; // the boot warning already fired
+  const noticesBefore = harness.notices.length;
+  await (plugin as any).reverifyLostKeyring();
+  assert.equal((plugin as any).lostKeyring, false, "flag cleared by the late key source");
+  assert.ok(
+    harness.notices.slice(noticesBefore).some((n: string) => n.includes("healthy again")),
+    "a heal notice tells the user the warning was a race",
+  );
+  // Cheap no-op when healthy: no extra notices.
+  const after = harness.notices.length;
+  await (plugin as any).reverifyLostKeyring();
+  assert.equal(harness.notices.length, after, "no repeated heal notices");
+  plugin.onunload();
+});
+
+test("the loss warning waits out two grace periods before firing", async () => {
+  const { harness } = buildHarness();
+  const { default: PluginClass } = await import("../src/main");
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "f3000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  const body = await sealNote(dek, vaultId, vaultId, "stranded", keyCopyFromKeyringData(keyring));
+  harness.files.set(".obsidian/plugins/sealed-note/backups/notes/old.md.2026-11-20T00-00-00-000Z.bak", body);
+
+  const plugin = new PluginClass();
+  plugin.app = harness.app;
+  plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
+  (plugin as any).lostRecheckMs = 10;
+  await plugin.onload();
+  // Inside the FIRST grace window: no flag, no warning yet.
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal((plugin as any).lostKeyring, false, "first window: not flagged yet");
+  // Both windows elapsed: a genuine loss finally warns.
+  for (let i = 0; i < 50 && !(plugin as any).lostKeyring; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal((plugin as any).lostKeyring, true, "flagged after both windows");
+  assert.ok(
+    harness.notices.some((n: string) => /Rebuild keyring/i.test(n)),
+    "the warning fired",
+  );
+  plugin.onunload();
+});
+
+/* ---------------- boot registry rescan (content-cache race) --------------- */
+
+test("the post-layout rescan heals vault-note detection missed by the onload scan", async () => {
+  // Real-app startup: onload runs while the vault content cache is still
+  // warming up, so the boot scan can see empty bodies. Once the layout is
+  // ready, the settled re-scan must recover the vault-note registry (which
+  // drives menus, seal/unseal and the keyring source pool).
+  const { harness } = buildHarness();
+  const { default: PluginClass } = await import("../src/main");
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+  const path = "life/apikey.md";
+  // Simulate the warm-up window: reads return "" during the boot scan.
+  harness.app.vault.cachedRead = async () => "";
+  harness.app.vault.read = async () => "";
+
+  const plugin = new PluginClass();
+  plugin.app = harness.app;
+  plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
+  (plugin as any).rescanDelayMs = 10;
+  const layoutCallbacks: Array<() => void> = [];
+  harness.app.workspace.onLayoutReady = (fn: () => void) => layoutCallbacks.push(fn);
+  await plugin.onload();
+
+  const vaultId = "e4000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  harness.files.set(path, await sealNote(dek, vaultId, vaultId, "keys", keyCopyFromKeyringData(keyring)));
+  // Cache warms up: reads now return real content.
+  harness.app.vault.cachedRead = async (f: any) => harness.files.get(f.path) ?? "";
+  harness.app.vault.read = async (f: any) => harness.files.get(f.path) ?? "";
+  assert.deepEqual(plugin.notes.vaultNotePaths(), [], "the onload scan missed it");
+
+  for (const fn of layoutCallbacks) fn(); // layout ready
+  for (let i = 0; i < 50 && plugin.notes.vaultNotePaths().length === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(
+    plugin.notes.vaultNotePaths(),
+    [path],
+    "the rescan recovered the vault-note registry",
+  );
+  assert.equal(await plugin.hasKeyring(), true, "the healed registry exposes the key source");
   plugin.onunload();
 });

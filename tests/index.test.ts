@@ -882,80 +882,8 @@ test("guard: ciphertext in a plain note survives stray keystrokes", async () => 
 });
 
 /* ------------------------------------------------------------------ */
-/* explorer badges (pure DOM helper against a hand-built tree)         */
+/* i18n                                                                */
 /* ------------------------------------------------------------------ */
-
-test("badges: applyExplorerBadges adds, keeps and removes lock spans", async () => {
-  const { applyExplorerBadges } = await import("../src/notes/explorer-badges");
-
-  const makeTitle = (path: string): any => {
-    const children: any[] = [];
-    const content: any = { className: "nav-file-title-content", parent: null };
-    const el: any = {
-      dataset: { path },
-      get firstChild() { return children[0] ?? null; },
-      children,
-      querySelector(sel: string) {
-        if (sel === ".sealed-nav-lock") return children.find((c) => c.className === "sealed-nav-lock") ?? null;
-        if (sel === ".nav-file-title-content") return content;
-        return null;
-      },
-      insertBefore(node: any, ref: any) {
-        const idx = ref ? children.indexOf(ref) : children.length;
-        children.splice(idx < 0 ? children.length : idx, 0, node);
-        node.parent = el;
-        return node;
-      },
-      createSpan(opts: any) {
-        const span: any = { className: opts.cls, textContent: opts.text, attrs: {}, children: [], parent: null };
-        span.setAttribute = (k: string, v: string) => { span.attrs[k] = v; };
-        span.remove = () => {
-          const idx = children.indexOf(span);
-          if (idx >= 0) children.splice(idx, 1);
-        };
-        return span;
-      },
-    };
-    children.push(content);
-    return el;
-  };
-  const root: any = {
-    titles: [] as any[],
-    querySelectorAll(sel: string) {
-      return sel === ".nav-file-title" ? this.titles : [];
-    },
-  };
-  const sealed = makeTitle("life/secret.sealed.md");
-  const plain = makeTitle("life/normal.md");
-  root.titles.push(sealed, plain);
-
-  const g = globalThis as any;
-  const prevCreate = g.document?.createElement;
-  if (!g.document) g.document = {};
-  g.document.createElement = () => {
-    const el: any = { className: "", textContent: "", setAttribute() {}, children: [], parent: null };
-    el.remove = () => {
-      const p2 = el.parent;
-      if (p2) p2.children = p2.children.filter((c: any) => c !== el);
-    };
-    return el;
-  };
-
-  applyExplorerBadges(root, new Set(["life/secret.sealed.md"]));
-  assert.equal(sealed.children.length, 2, "badge inserted for the sealed note");
-  assert.equal(sealed.children[0].className, "sealed-nav-lock", "badge is the FIRST child");
-  assert.equal(plain.children.length, 1, "plain note untouched");
-
-  // Idempotent: a second pass adds nothing.
-  applyExplorerBadges(root, new Set(["life/secret.sealed.md"]));
-  assert.equal(sealed.children.length, 2, "second pass adds no duplicate");
-
-  // Demotion removes the badge.
-  applyExplorerBadges(root, new Set());
-  assert.equal(sealed.children.length, 1, "badge removed once the note is plain");
-
-  g.document.createElement = prevCreate;
-});
 
 test("i18n: no user-facing Chinese string literals outside i18n.ts (regression guard)", async () => {
   // Parsing TS comments correctly is a whole grammar; this guard errs on the
