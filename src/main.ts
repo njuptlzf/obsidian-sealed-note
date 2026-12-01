@@ -775,23 +775,41 @@ export default class SealedNotePlugin extends Plugin {
         if (!(file instanceof TFile)) return;
         if (file.extension !== "md") return; // shadows and attachments: no note actions
 
-        // Fixed entry, decided at click time. Reading this one note is what
-        // keeps the menu honest for in-place notes (any filename) without a
-        // vault-wide scan at startup.
+        // Smart flat menu. Obsidian's Menu API has no submenus, and the
+        // callback is synchronous, so the note's state decides which verb
+        // items appear: known-private notes (suffix or session cache) get
+        // their exact action; anything else gets only the lock offer.
+        // Unlocking is deliberately NOT a menu item here: the open flow
+        // (healIdentity -> guard banner / locked card) is the one entrance
+        // that cannot misfire, and a menu "unlock" on a plain note would
+        // just be a dead-end notice.
         menu.addSeparator();
-        menu.addItem((item) =>
-          item
-            .setTitle(t("menu.private"))
-            .setIcon("lock")
-            .onClick(() => void this.guard(() => this.privateNoteAction(file))),
-        );
-        // "Decrypt document" works on private notes and plain notes alike.
-        menu.addItem((item) =>
-          item
-            .setTitle(t("cmd.decrypt.document.name"))
-            .setIcon("file-output")
-            .onClick(() => void this.guard(() => this.decryptDocument(file))),
-        );
+        if (this.notes.isSealedPath(file.path)) {
+          const unlocked = this.isUnlocked(file.path);
+          menu.addItem((item) =>
+            item
+              .setTitle(unlocked ? t("menu.lockNote") : t("menu.unlockNote"))
+              .setIcon(unlocked ? "lock" : "unlock")
+              .onClick(() =>
+                void this.guard(() =>
+                  unlocked ? this.lockNote(file.path) : this.unlockNote(file),
+                ),
+              ),
+          );
+          menu.addItem((item) =>
+            item
+              .setTitle(t("cmd.demote.name"))
+              .setIcon("file-minus")
+              .onClick(() => void this.guard(() => this.demoteToPlain(file))),
+          );
+        } else {
+          menu.addItem((item) =>
+            item
+              .setTitle(t("cmd.lockDocument.name"))
+              .setIcon("lock")
+              .onClick(() => void this.guard(() => this.lockEntry(file))),
+          );
+        }
       }),
     );
 
@@ -1393,15 +1411,13 @@ export default class SealedNotePlugin extends Plugin {
   }
 
   /**
-   * The fixed file-menu entry「私密笔记…」. Reads only the clicked note and then
-   * does the one thing that makes sense for its current state:
-   *   - locked private note          -> unlock (credential)
-   *   - unlocked private note        -> lock now
-   *   - private note left plaintext  -> re-seal it (crash recovery)
-   *   - ordinary note               -> lock it in place
+   * File-menu "Lock" for notes whose state is not known yet. A plain note is
+   * locked in place; a revealed private note is re-sealed; a locked one is
+   * pointed at the unlock entrance (the guard banner / locked card shown
+   * once the note is opened and classified).
    */
-  async privateNoteAction(file: TFile): Promise<void> {
-    if ((await this.notes.classify(file)) !== "private") {
+  async lockEntry(file: TFile): Promise<void> {
+    if (!(await this.notes.isPrivatePath(file.path))) {
       await this.lockDocument(file);
       return;
     }
@@ -1414,7 +1430,7 @@ export default class SealedNotePlugin extends Plugin {
       await this.sealRevealedOnOpen(file);
       return;
     }
-    await this.unlockNote(file);
+    new Notice(t("notice.alreadyPrivateLocked"));
   }
 
   /**
