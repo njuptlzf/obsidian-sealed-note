@@ -15,10 +15,11 @@
  * Normal markdown files are never opened or modified.
  */
 
+import { t } from "../i18n";
 import { App } from "obsidian";
 import { KeyringData, keyCopyFromKeyringData } from "../core/keyring";
-import { keyCopiesEqual } from "../core/format";
-import { SealedNoteStore, SHADOW_SUFFIX } from "../storage/sealed-note-store";
+import { keyCopiesEqual, noteBodyState } from "../core/format";
+import { SealedNoteStore } from "../storage/sealed-note-store";
 import { log } from "../util/log";
 
 export interface RefreshResult {
@@ -58,23 +59,26 @@ export class KeyCopyRefreshService {
       failures: [],
     };
 
-    // This is an explicit maintenance pass (password change, "refresh key
-    // copies"), so it may read the vault: identity is content-based and an
-    // in-place sealed note can have any filename. Shadow files carry the same
-    // wrapped key while a note is revealed, so they are refreshed too.
+    // Only files that look like our notes are considered. Other markdown is
+    // never read, let alone written.
     const files = this.app.vault
       .getFiles()
-      .filter((f) => f.extension === "md" || this.notes.isShadowPath(f.path));
+      .filter((f) => this.notes.isKeySourcePath(f.path));
 
     for (const file of files) {
       if (!shouldContinue()) break;
 
       try {
-        const shadow = this.notes.isShadowPath(file.path);
+        // A locked note's body IS the envelope; unlocked plaintext is not a
+        // key source.
+        if (this.notes.isSealedPath(file.path)) {
+          const noteRaw = await this.app.vault.read(file).catch(() => "");
+          if (noteBodyState(noteRaw) !== "sealed") continue;
+        }
         const envelope = await this.notes.tryReadEnvelope(file);
         if (!envelope) {
-          // Ordinary note / unreadable shadow: not a private source.
-          if (shadow) result.failed++;
+          result.failed++;
+          result.failures.push(t("refresh.notValid", { path: file.path }));
           continue;
         }
         if (!envelope.keys) {
@@ -90,11 +94,7 @@ export class KeyCopyRefreshService {
           continue;
         }
 
-        if (shadow) {
-          await this.notes.updateShadowKeyCopy(file.path.slice(0, -SHADOW_SUFFIX.length), copy);
-        } else {
-          await this.notes.updateKeyCopy(file, envelope, copy);
-        }
+        await this.notes.updateKeyCopy(file, envelope, copy);
         result.updated++;
         this.log.info("key_copy_refreshed", { path: file.path, from: envelope.keys.epoch, to: copy.epoch });
       } catch (error) {
@@ -113,13 +113,17 @@ export class KeyCopyRefreshService {
     return result;
   }
 
-  /** How many sources would be changed right now? Preview for the UI. */
+  /** How many notes would be changed right now? Cheap preview for the UI. */
   async countStale(keyring: KeyringData): Promise<number> {
     const copy = keyCopyFromKeyringData(keyring);
     let stale = 0;
     for (const file of this.app.vault.getFiles()) {
-      if (file.extension !== "md" && !this.notes.isShadowPath(file.path)) continue;
+      if (!this.notes.isKeySourcePath(file.path)) continue;
       try {
+        if (this.notes.isSealedPath(file.path)) {
+          const noteRaw = await this.app.vault.read(file).catch(() => "");
+          if (noteBodyState(noteRaw) !== "sealed") continue;
+        }
         const env = await this.notes.tryReadEnvelope(file);
         if (env?.keys && !keyCopiesEqual(env.keys, copy) && env.keys.epoch <= copy.epoch) stale++;
       } catch {

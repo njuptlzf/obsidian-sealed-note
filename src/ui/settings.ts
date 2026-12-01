@@ -57,12 +57,7 @@ export class SealedNoteSettingTab extends PluginSettingTab {
     const card = parent.createDiv({ cls: "sealed-card" });
     new Setting(card).setName(t("settings.status")).setHeading();
 
-    // Discovery is lazy: the first key-bearing note (or shadow) is read when
-    // this page opens, so make it visible that this can take a moment in a
-    // large vault. Nothing is read at plugin startup.
-    const pending = card.createEl("p", { text: t("settings.detecting"), cls: "sealed-hint" });
     const exists = await this.plugin.hasKeyring();
-    pending.empty();
     if (!exists) {
       card.createEl("p", { text: t("settings.noKey"), cls: "sealed-hint" });
       const btn = card.createEl("button", { text: t("settings.setupNow"), cls: "mod-cta" });

@@ -38,7 +38,7 @@ import { generateRecoveryKey } from "./core/recovery";
 import { createKeyring, createKeyringWithoutPassword, formatKeyringFromCopy, keyFingerprint, newVaultId, SLOT_PASSWORD, SLOT_TOTP, SLOT_PASSWORD_TOTP, SLOT_RECOVERY, KeyringData, setSlot } from "./core/keyring";
 import { describeError, Err, SealedNoteError } from "./util/errors";
 import { log, setLogLevel } from "./util/log";
-import { findInlinePayloads, findUnsealedBlocks, looksLikeNoteEnvelope } from "./core/format";
+import { findUnsealedBlocks, looksLikeNoteEnvelope } from "./core/format";
 import { TotpSetupModal } from "./ui/totp-modal";
 import { CandidatePickerModal, SecretPromptModal } from "./ui/recovery-modals";
 import { UnlockModeModal, PasswordPromptModal } from "./ui/mode-modals";
@@ -98,8 +98,14 @@ export default class SealedNotePlugin extends Plugin {
    * identical to a real loss. Tests shrink this to keep runs fast.
    */
   lostRecheckMs = 5000;
-  /** the first setup attempt runs the loss check once per session */
-  private lossChecked = false;
+  /**
+   * Delay before the post-layout registry rescan. Plugin onload can run while
+   * the vault's content cache is still warming up: file LISTS are complete,
+   * but per-file reads may return empty bodies, so the boot content scan can
+   * silently miss notes (the persisted index still covers vault notes; half
+   * lock detection is content-only). One settled re-scan closes that gap.
+   */
+  rescanDelayMs = 3000;
   /** note being created + opened by newSealedNote; file-open hook must skip it */
   private creatingNotePath: string | null = null;
   private statusBarEl: HTMLElement | null = null;
@@ -160,10 +166,12 @@ export default class SealedNotePlugin extends Plugin {
     // Order matters: NoteKeyringStore depends on SealedNoteStore for the
     // ".sealed.md" path rule. Construct the store first.
     this.notes = new SealedNoteStore(this.app, dataDir);
-    // No boot scan: identity is resolved lazily for the note the user opens or
-    // clicks. Only stale plugin-side files from older builds are removed, and
-    // the crash check reads shadow files (bounded by currently unlocked notes).
-    void this.guard(() => this.notes.cleanLegacyState());
+    // Locked notes can have any filename, so build the registry from note
+    // bodies before any hook asks isSealedPath(). Awaiting here keeps the
+    // startup state deterministic; content remains the source of truth.
+    await this.notes.refreshVaultPaths();
+    // Old builds kept plaintext working copies in a visible folder; wipe the
+    // leftovers and warn about notes still revealed from a crash.
     void this.guard(() => this.recoverAfterCrash());
     this.keyringStore = new NoteKeyringStore(this.app, this.notes);
     this.sessions = new SessionStore();
@@ -176,22 +184,7 @@ export default class SealedNotePlugin extends Plugin {
     // A DEK cache for a plain note (reading-view block/pill decrypt) must know
     // which leaf showed it, or the close-policy sweep cannot see the tab close
     // and the cache outlives its note (reopened note reveals without a prompt).
-    this.unlockService.onSessionCached = (path) => {
-      this.rememberLeafFor(path);
-      // A block unlock on a PLAIN note caches the DEK for reading a sn1.
-      // payload. Those payloads carry no key copy (unlike note envelopes), so
-      // a key-only shadow must exist while such ciphertext remains. Private
-      // notes already carry theirs; only actual ciphertext earns a shadow.
-      void this.guard(async () => {
-        if (await this.notes.isPrivatePath(path)) return;
-        const file = this.app.vault.getAbstractFileByPath(path);
-        if (!(file instanceof TFile)) return;
-        const raw = await this.app.vault.cachedRead(file).catch(() => "");
-        if (findInlinePayloads(raw).length === 0) return;
-        const kr = await this.unlockService.keyring();
-        if (kr) await this.notes.markBlockKeySource(path, kr);
-      });
-    };
+    this.unlockService.onSessionCached = (path) => this.rememberLeafFor(path);
     this.unlockService.setUi(() => ({
       prompt: (request) =>
         new Promise((resolve) => {
@@ -209,11 +202,38 @@ export default class SealedNotePlugin extends Plugin {
       },
     }));
 
-    // The keyring is discovered on demand (settings, unlock, first setup), not
-    // at boot: a vault with many notes must not be read just to start up.
-    // A vault with sealed backups but no live key source loses its keyring;
-    // that is checked the first time a fresh setup could overwrite the old
-    // ciphertext (see confirmFreshKeyring).
+    // Existing keyring decides the vault id; otherwise the id is minted on first setup.
+    const existing = await this.keyringStore.load().catch((error) => {
+      this.log.error("keyring_load_failed", { error: String(error) });
+      new Notice(describeError(error), 10000);
+      return null;
+    });
+    if (existing) this.vaultIdentifier = existing.vaultId;
+    // A vault with sealed backups but no live key source lost its keyring:
+    // warn at boot and gate any fresh setup until it is rebuilt, so a new
+    // key is never silently minted over ciphertext the user still owns.
+    void this.guard(() => this.detectLostKeyring());
+
+    // Re-run the registry scan after the layout has settled: the onload scan
+    // races the vault's content cache (see rescanDelayMs). Two passes - the
+    // first can still land inside a sync client's rewrite window.
+    this.app.workspace.onLayoutReady?.(() => {
+      for (const delay of [this.rescanDelayMs, this.rescanDelayMs * 3]) {
+        window.setTimeout(() => {
+          void this.guard(async () => {
+            await this.notes.refreshVaultPaths();
+            this.refreshStatusBar();
+            await this.reverifyLostKeyring();
+            this.log.info("vault_paths_rescanned", { delay });
+          });
+        }, delay);
+      }
+    });
+
+    // Locked notes are ordinary Markdown files whose body holds the envelope.
+    // There is no custom view: opening one shows the ciphertext in the native
+    // editor and the user starts an unlock explicitly (menu / reading-view
+    // marker). This keeps Obsidian's own navigation, history and sync intact.
 
     registerEncryptedCodeBlocks(this);
     registerInlinePayloads(this);
@@ -247,20 +267,25 @@ export default class SealedNotePlugin extends Plugin {
       this.app.vault.on("modify", (file: TAbstractFile) => {
         if (!(file instanceof TFile)) return;
         if (this.selfWrites.has(file.path)) return; // our own re-seal write
-        // Identity is decided from THIS note's content (and its shadow), so a
-        // plain note that only holds a DEK cache for inline blocks is never
-        // treated as a revealed note and its body is never re-sealed. A modify
-        // on an unknown path may be a synced-in or renamed envelope: content
-        // decides, no vault-wide scan involved.
+        // Only private notes have a plaintext body to flush into a payload.
+        // A plain note may hold a DEK *cache* session (inline-block unlock),
+        // and treating that body as a revealed note would seal the whole
+        // note through the legacy-migration path - destroying the user's
+        // file. Plain notes never go through flushNote, period.
+        if (this.notes.isSealedPath(file.path)) {
+          if (this.isUnlocked(file.path)) this.scheduleFlush(file.path);
+          return;
+        }
+        // A modify on an unknown path may be a synced-in or renamed envelope:
+        // content decides. Healing here restores menus and identity without
+        // waiting for the user to press unlock.
         void this.guard(async () => {
-          const isPrivate = await this.notes.healIdentity(file);
-          if (isPrivate) {
-            if (this.isUnlocked(file.path)) this.scheduleFlush(file.path);
+          if (await this.notes.healIdentity(file)) {
             await this.reverifyLostKeyring();
             return;
           }
           await this.trackUnsealed(file.path);
-          // A synced-in key-bearing note ends a loss race too.
+          // A synced-in key-bearing note ends the boot loss race too.
           await this.reverifyLostKeyring();
         });
       }),
@@ -317,10 +342,13 @@ export default class SealedNotePlugin extends Plugin {
       /* folder absent - nothing to do */
     }
 
-    // 2. Notes still revealed on disk (crash while unlocked). Found through
-    //    their shadow files only: no vault-wide body scan, and the list can
-    //    only be as long as the number of notes that were open.
-    const revealed = await this.notes.revealedNotePaths();
+    // 2. Notes still revealed on disk (crash while unlocked).
+    const revealed: string[] = [];
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!this.notes.isSealedPath(file.path)) continue;
+      const raw = await this.app.vault.cachedRead(file).catch(() => "");
+      if (raw && this.notes.isRevealedText(raw)) revealed.push(file.path);
+    }
     if (revealed.length) {
       this.log.warn("plaintext_notes_recovered", { count: revealed.length });
       new Notice(
@@ -434,8 +462,6 @@ export default class SealedNotePlugin extends Plugin {
    * ciphertext. Flag it; runSetup() asks before minting a new key.
    */
   private async detectLostKeyring(): Promise<void> {
-    // The cached discovery result may predate a sync delivery.
-    this.keyringStore.invalidate();
     if (await this.hasKeyring()) return;
     if (!(await this.notes.hasSealedBackups())) return;
     // Boot-time windows: a sync client rewriting the only key-bearing note, or
@@ -451,10 +477,10 @@ export default class SealedNotePlugin extends Plugin {
     }
     this.lostKeyring = true;
     // Diagnostics for the false-positive class: if this ever fires again, the
-    // counters show which pool looked empty when the guard ran.
+    // counters show which pool looked empty at boot (file list vs registry).
     this.log.warn("keyring_lost_backups_found", {
       files: this.app.vault.getFiles().length,
-      known: this.notes.vaultNotePaths().length,
+      registry: this.notes.vaultNotePaths().length,
     });
     new Notice(t("guard.lostBootNotice"), 15000);
   }
@@ -480,15 +506,8 @@ export default class SealedNotePlugin extends Plugin {
    * a Notice reminder instead of another modal.
    */
   private async confirmFreshKeyring(): Promise<boolean> {
-    // Run the loss check once, at the first moment a new key could overwrite
-    // old ciphertext. Deferring it from boot is what keeps startup free of
-    // vault reads; the safety guarantee itself is unchanged.
-    if (!this.lossChecked) {
-      this.lossChecked = true;
-      await this.detectLostKeyring();
-    }
-    // The check can be stale (sync delivered the key source meanwhile): never
-    // gate a healthy vault on it.
+    // The boot flag can be stale (sync delivered the key source after the
+    // grace period): never gate a healthy vault on it.
     if (this.lostKeyring && (await this.hasKeyring())) {
       this.lostKeyring = false;
       this.log.info("keyring_loss_healed_before_setup", {});
@@ -773,25 +792,45 @@ export default class SealedNotePlugin extends Plugin {
           return;
         }
         if (!(file instanceof TFile)) return;
-        if (file.extension !== "md") return; // shadows and attachments: no note actions
+        const isSealed = this.notes.isSealedPath(file.path);
 
-        // Fixed entry, decided at click time. Reading this one note is what
-        // keeps the menu honest for in-place notes (any filename) without a
-        // vault-wide scan at startup.
-        menu.addSeparator();
-        menu.addItem((item) =>
-          item
-            .setTitle(t("menu.private"))
-            .setIcon("lock")
-            .onClick(() => void this.guard(() => this.privateNoteAction(file))),
-        );
-        // "Decrypt document" works on private notes and plain notes alike.
-        menu.addItem((item) =>
-          item
-            .setTitle(t("cmd.decrypt.document.name"))
-            .setIcon("file-output")
-            .onClick(() => void this.guard(() => this.decryptDocument(file))),
-        );
+        // Like Obsidian's own "New note": the create action lives on folders,
+        // not on files, so a file right-click only offers decryption actions.
+        // "Decrypt document" works on sealed notes and plain notes alike.
+          menu.addSeparator();
+          if (!isSealed && file.extension === "md") {
+            menu.addItem((item) =>
+              item
+                .setTitle(t("cmd.lockDocument.name"))
+                .setIcon("lock")
+                .onClick(() => void this.guard(() => this.lockDocument(file))),
+            );
+          }
+          menu.addItem((item) =>
+            item
+              .setTitle(t("cmd.decrypt.document.name"))
+              .setIcon("file-output")
+              .onClick(() => void this.guard(() => this.decryptDocument(file))),
+          );
+
+          if (isSealed) {
+          const unlocked = this.isUnlocked(file.path);
+          menu.addItem((item) =>
+            item
+              .setTitle(unlocked ? t("menu.lockNote") : t("prompt.enter"))
+              .setIcon(unlocked ? "lock" : "unlock")
+              .onClick(() => {
+                if (unlocked) void this.guard(() => this.lockNote(file.path));
+                else void this.guard(() => this.unlockNote(file));
+              }),
+          );
+          menu.addItem((item) =>
+            item
+              .setTitle(t("cmd.demote.name"))
+              .setIcon("file-minus")
+              .onClick(() => void this.guard(() => this.demoteToPlain(file))),
+          );
+        }
       }),
     );
 
@@ -893,25 +932,28 @@ export default class SealedNotePlugin extends Plugin {
           }
         });
         if (!file) return;
-        void this.guard(async () => {
-          // One content-based decision for every opened note: envelope or a
-          // note-kind shadow means private; anything else is ordinary. This is
-          // where a note that was never seen this session becomes known.
-          if (!(await this.notes.healIdentity(file))) {
+        if (!this.notes.isSealedPath(file.path)) {
+          // Opening a note whose body is an envelope but whose identity was
+          // lost (external rename, missed event): heal before deciding it is
+          // a plain note, so the editor and menus agree.
+          void this.guard(async () => {
+            if (await this.notes.healIdentity(file)) {
+              return;
+            }
             await this.trackUnsealed(file.path);
-            return;
-          }
-          // A workspace-restored tab can point at a note deleted while closed.
-          if (!this.app.vault.getAbstractFileByPath(file.path)) {
-            this.sessions.lock(file.path);
-            return;
-          }
-          // The safety net for every leak path (crash, quit-before-async-write,
-          // a note renamed off .sealed.md): a private note whose body is still
-          // plaintext must never be readable as plaintext again. Re-seal it
-          // before the user sees a word, which needs the credential.
-          await this.sealRevealedOnOpen(file);
-        });
+          });
+          return;
+        }
+        // A workspace-restored tab can point at a note deleted while closed.
+        if (!this.app.vault.getAbstractFileByPath(file.path)) {
+          this.sessions.lock(file.path);
+          return;
+        }
+        // The safety net for every leak path (crash, quit-before-async-write,
+        // a note renamed off .sealed.md): a vault note whose body is still
+        // plaintext must never be readable as plaintext again. Re-seal it
+        // before the user sees a word, which needs the credential.
+        void this.guard(() => this.sealRevealedOnOpen(file));
       }),
     );
 
@@ -939,13 +981,11 @@ export default class SealedNotePlugin extends Plugin {
             }
           }
         });
-        // Switched ONTO a note: content decides whether the block trail takes
-        // it, and a first visit also teaches the store its identity.
-        void this.guard(async () => {
-          const file = this.app.vault.getAbstractFileByPath(active.path);
-          if (file instanceof TFile && (await this.notes.healIdentity(file))) return;
-          await this.trackUnsealed(active.path);
-        });
+        // Switched ONTO a plain note with a stale trail (sealed elsewhere or
+        // the file was fixed): recompute so the status bar stops nagging.
+        if (!this.notes.isSealedPath(active.path)) {
+          void this.guard(() => this.trackUnsealed(active.path));
+        }
         this.sweepClosedNoteTabs();
         this.sweepUnsealedClosedTabs();
       }),
@@ -1190,9 +1230,9 @@ export default class SealedNotePlugin extends Plugin {
       // Reveal the (empty) body in place and open the native editor, exactly
       // like Obsidian's own "new note". No working copy, no second prompt.
       await this.revealBlank(file);
-      // A new note is born revealed. create() already wrote its shadow (the
-      // envelope with the wrapped key), so a crash before the first re-seal
-      // still leaves the next start a traceable note with a key source.
+      // A new note is born revealed: journal it like any other unlock so a
+      // crash before the first re-seal still leaves the next boot a trace.
+      await this.notes.markRevealed(file.path);
       await this.showAsMarkdown(file.path);
       this.rememberLeafFor(file.path);
       // The tab switch fires active-leaf-change; make sure the create itself
@@ -1343,9 +1383,10 @@ export default class SealedNotePlugin extends Plugin {
         }
       });
       this.sessions.put(noteFile.path, dek, "unlock", sessionKr ?? undefined);
-      // revealNote already wrote the shadow (the original envelope, including
-      // its wrapped key copy) before the body became plaintext, so the crash
-      // window is covered without a separate journal write.
+      // Journal the unlocked state right away: from here until re-seal the
+      // body is plaintext, and a crash in this window must leave a trace the
+      // next boot can recognise (transient revealed.json, deleted on re-seal).
+      await this.notes.markRevealed(noteFile.path);
       await this.showAsMarkdown(noteFile.path);
       this.rememberLeafFor(noteFile.path);
       this.refreshStatusBar();
@@ -1390,31 +1431,6 @@ export default class SealedNotePlugin extends Plugin {
     new Notice(t("notice.resealedOnOpen", { name: file.basename }), 8000);
     this.log.info("note_resealed_on_open", { path: file.path });
     this.refreshStatusBar();
-  }
-
-  /**
-   * The fixed file-menu entry「私密笔记…」. Reads only the clicked note and then
-   * does the one thing that makes sense for its current state:
-   *   - locked private note          -> unlock (credential)
-   *   - unlocked private note        -> lock now
-   *   - private note left plaintext  -> re-seal it (crash recovery)
-   *   - ordinary note               -> lock it in place
-   */
-  async privateNoteAction(file: TFile): Promise<void> {
-    if ((await this.notes.classify(file)) !== "private") {
-      await this.lockDocument(file);
-      return;
-    }
-    if (this.isUnlocked(file.path)) {
-      await this.lockNote(file.path);
-      return;
-    }
-    const raw = await this.app.vault.read(file).catch(() => "");
-    if (this.notes.isRevealedText(raw)) {
-      await this.sealRevealedOnOpen(file);
-      return;
-    }
-    await this.unlockNote(file);
   }
 
   /**
@@ -1628,7 +1644,7 @@ export default class SealedNotePlugin extends Plugin {
    * trail that drives the status bar and the leaving-point seal attempts.
    */
   private async trackUnsealed(path: string): Promise<void> {
-    if (await this.notes.isPrivatePath(path)) return;
+    if (this.notes.isSealedPath(path)) return;
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) {
       if (this.unsealedNotes.delete(path)) this.refreshStatusBar();
@@ -1639,11 +1655,6 @@ export default class SealedNotePlugin extends Plugin {
     const has = findUnsealedBlocks(raw).length > 0;
     if (has) this.unsealedNotes.add(path);
     else this.unsealedNotes.delete(path);
-    // Last ciphertext block decrypted/removed: the journal's key copy was only
-    // held for those blocks, so release it (no-op when nothing is recorded).
-    if (findInlinePayloads(raw).length === 0) {
-      await this.notes.markBlockKeyRemoved(path);
-    }
     if (has !== had) {
       if (has) this.rememberUnsealedLeaf(path);
       else this.unsealedLeaves.delete(path);
@@ -1848,7 +1859,7 @@ export default class SealedNotePlugin extends Plugin {
     }
     const file = this.app.workspace.getActiveFile();
     if (!file) return;
-    if (await this.notes.isPrivatePath(file.path)) {
+    if (this.notes.isSealedPath(file.path)) {
       new Notice(t("notice.alreadyEncrypted"));
       return;
     }
@@ -1909,7 +1920,7 @@ export default class SealedNotePlugin extends Plugin {
    * makes. The user can delete the original afterwards.
    */
   async decryptWholeFile(file: TFile): Promise<void> {
-    if (!(await this.notes.isPrivatePath(file.path))) {
+    if (!this.notes.isSealedPath(file.path)) {
       new Notice(t("notice.notSealed"));
       return;
     }
@@ -1961,11 +1972,7 @@ export default class SealedNotePlugin extends Plugin {
    */
   async lockDocument(file: TFile | null): Promise<void> {
     if (!file || file.extension !== "md") return;
-    if (await this.notes.isPrivatePath(file.path)) {
-      new Notice(t("notice.alreadyLocked"));
-      return;
-    }
-    if (!this.notes.isRevealedText(await this.app.vault.read(file).catch(() => ""))) {
+    if (this.notes.isSealedPath(file.path) || !this.notes.isRevealedText(await this.app.vault.read(file).catch(() => ""))) {
       new Notice(t("notice.alreadyLocked"));
       return;
     }
@@ -1997,7 +2004,7 @@ export default class SealedNotePlugin extends Plugin {
    * so future opens never ask for a password again.
    */
   async demoteToPlain(file: TFile | null): Promise<void> {
-    if (!file || !(await this.notes.isPrivatePath(file.path))) {
+    if (!file || !this.notes.isSealedPath(file.path)) {
       new Notice(t("notice.notSealed"));
       return;
     }
@@ -2036,7 +2043,7 @@ export default class SealedNotePlugin extends Plugin {
   }
 
   async decryptDocument(file: TFile): Promise<void> {
-    if (await this.notes.isPrivatePath(file.path)) {
+    if (this.notes.isSealedPath(file.path)) {
       await this.decryptWholeFile(file);
       return;
     }
@@ -2132,11 +2139,7 @@ export default class SealedNotePlugin extends Plugin {
   /** Drop in-memory state for a deleted note; ciphertext died with the file. */
   private async onNoteDeleted(file: TAbstractFile): Promise<void> {
     if (!file || typeof file.path !== "string") return;
-    // A deleted note can be: a known private note, an unopened in-place sealed
-    // note (no in-memory identity yet), or a crash-revealed note whose shadow
-    // is the only trace. The shadow check keeps that last case from orphaning
-    // a key-bearing file next to a note that no longer exists.
-    if (!this.notes.isSealedPath(file.path) && !this.notes.hasShadow(file.path)) {
+    if (!this.notes.isSealedPath(file.path)) {
       // Plain note gone: its trail entry would nag for a file that no longer
       // exists. Drop it.
       if (this.unsealedNotes.delete(file.path)) {
@@ -2256,7 +2259,7 @@ export default class SealedNotePlugin extends Plugin {
    * would encrypt a note the user considers ordinary.
    */
   private async resealLeftoverPlaintext(result: RecoveryResult): Promise<void> {
-    const targets = await this.collectResealTargets(result);
+    const targets = this.collectResealTargets(result);
     if (targets.size === 0) return;
 
     const proceed = await new Promise<boolean>((resolve) => {
@@ -2294,9 +2297,9 @@ export default class SealedNotePlugin extends Plugin {
   }
 
   /** Plaintext notes a recovery should re-seal (see resealLeftoverPlaintext). */
-  private async collectResealTargets(result: RecoveryResult): Promise<Map<string, TFile>> {
+  private collectResealTargets(result: RecoveryResult): Map<string, TFile> {
     const targets = new Map<string, TFile>();
-    for (const path of await this.notes.revealedNotePaths()) {
+    for (const path of this.notes.revealedNotePaths()) {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (file instanceof TFile) targets.set(file.path, file);
     }
