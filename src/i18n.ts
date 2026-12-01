@@ -225,6 +225,7 @@ const en: Record<string, string> = {
 
   // ---- settings ----
   "settings.status": "Key status",
+  "settings.detecting": "Checking notes for a key copy…",
   "settings.language": "Language",
   "settings.languageDesc": "Interface language",
   // Keyring-loss guard: the boot scan found ciphertext backups but no live
@@ -353,7 +354,6 @@ const en: Record<string, string> = {
   "block.hide": "Hide",
   "recovery.epochSlots": "gen {epoch} - slots: {slots}",
   "recovery.candidateDesc": "{path} (gen {epoch}, slots: {slots})",
-  "refresh.notValid": "{path}: not a valid encrypted note",
   "unlock.switchPasswordNeeds": "Switching to password-only mode needs a master password first (this vault has no standalone password channel).",
   "unlock.wrongCredential": "Credential rejected. Check what you typed and try again; repeated failures trigger a temporary lockout. If this keeps happening, the credential or the seed on this device may have changed - use the Recovery key tab, then rebind in settings.",
   "status.locked": "Locked",
@@ -363,6 +363,7 @@ const en: Record<string, string> = {
   "menu.encrypt": "Encrypt selection",
   "menu.decryptClipboard": "Decrypt selection to clipboard",
   "menu.lockNote": "Lock this note",
+  "menu.private": "Private note…",
   "menu.decryptWhole": "Decrypt whole note (to plaintext .md)",
   "status.clickLockAll": "Click to lock all",
   "menu.unlock": "Unlock",
@@ -621,6 +622,7 @@ const zh: Record<string, string> = {
 
   // ---- settings ----
   "settings.status": "密钥状态",
+  "settings.detecting": "正在检测笔记中的密钥副本…",
   "settings.language": "界面语言",
   "settings.languageDesc": "选择插件界面的显示语言",
   // Keyring-loss guard: mirror of the English guard.* keys above.
@@ -746,7 +748,6 @@ const zh: Record<string, string> = {
   "block.hide": "隐藏",
   "recovery.epochSlots": "第 {epoch} 代 · 含 {slots} 槽",
   "recovery.candidateDesc": "{path}（第 {epoch} 代，含 {slots} 槽）",
-  "refresh.notValid": "{path}: 不是有效的加密笔记",
   "unlock.switchPasswordNeeds": "切换为纯密码模式需要先设置一个主密码（当前保管库没有独立的密码通道）。",
   "unlock.wrongCredential": "凭据不正确，请检查输入后重试；连续失败会触发临时锁定。如果反复失败，可能是这台设备上的凭据或种子已经更换——改用「恢复密钥」标签页进入，再到设置里重新绑定。",
   "status.locked": "🔒 已锁定",
@@ -756,6 +757,7 @@ const zh: Record<string, string> = {
   "menu.encrypt": "加密所选内容",
   "menu.decryptClipboard": "解密所选内容到剪贴板",
   "menu.lockNote": "锁定这篇笔记",
+  "menu.private": "私密笔记…",
   "menu.decryptWhole": "解密整个文档（转为明文 .md）",
   "status.clickLockAll": "点击状态栏可一键锁定全部",
   "menu.unlock": "解锁",
