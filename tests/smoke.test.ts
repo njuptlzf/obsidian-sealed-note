@@ -457,14 +457,11 @@ test("v2: the same body flips from plaintext to envelope on lock, with no sideca
   const file = await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "Private/edit", "edit");
   plugin.sessions.put(file.path, dek, "test");
   await plugin.unlockNote(file);
-  const journalPath = ".obsidian/plugins/sealed-note/revealed.json";
-  for (let i = 0; i < 50 && !harness.files.has(journalPath); i++) {
+  const shadowPath = `${file.path}.shadow`;
+  for (let i = 0; i < 50 && !harness.files.has(shadowPath); i++) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  assert.ok(
-    (harness.files.get(journalPath) ?? "").includes(file.path),
-    "unlocking leaves a shadow file naming the plaintext note",
-  );
+  assert.ok(harness.files.has(shadowPath), "unlocking leaves a shadow file holding the envelope");
 
   // The user edits the body directly; there is no ref line to preserve.
   harness.files.set(file.path, "# 改过的标题\n\n正文 secret-xyz\n");
@@ -485,7 +482,7 @@ test("v2: the same body flips from plaintext to envelope on lock, with no sideca
     ![...harness.files.keys()].some((p: string) => p.endsWith(".sealedpayload")),
     "no sidecar was used at any point",
   );
-  assert.equal(harness.files.has(journalPath), false, "locking deletes the shadow file, WPS style");
+  assert.equal(harness.files.has(shadowPath), false, "locking deletes the shadow file, WPS style");
   plugin.onunload();
 });
 
@@ -803,7 +800,9 @@ test("refresh is idempotent and skips notes already current", async () => {
   await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "Private/b", "B");
 
   const first = await plugin.keyCopies.refreshAll(keyring);
-  assert.equal(first.current, 2, "already at current epoch, nothing to do");
+  // Two notes, each with its shadow (the note is born revealed, so the
+  // envelope lives in the shadow until the first lock): four live copies.
+  assert.equal(first.current, 4, "already at current epoch, nothing to do");
   assert.equal(first.updated, 0);
 
   const stale = await plugin.keyCopies.countStale(keyring);
@@ -834,7 +833,7 @@ test("refresh touches only encrypted notes, never normal markdown", async () => 
 
   await setSlot(keyring, dek, "password", "new-pass-123456");
   const result = await plugin.keyCopies.refreshAll(keyring);
-  assert.equal(result.updated, 1, "only the sealed note changed");
+  assert.equal(result.updated, 2, "the sealed note and its shadow changed");
 
   assert.equal(harness.files.get("daily/2026-01-01.md"), dailyBefore);
   assert.equal(harness.files.get("life/apikey.md"), apikeyBefore);
@@ -872,9 +871,10 @@ test("refresh can be interrupted and resumed without corrupting content", async 
   })());
   assert.equal(partial.updated, 1);
 
-  // Resume: exactly the remaining three are updated.
+  // Resume: exactly the remaining sources are updated (4 notes + 4 shadows,
+  // one was already brought current before the interruption).
   const rest = await plugin.keyCopies.refreshAll(keyring);
-  assert.equal(rest.updated, 3);
+  assert.equal(rest.updated, 7);
   assert.equal(rest.current, 1);
 
   // Every note's content is byte-identical to before the interruption.
@@ -2760,7 +2760,7 @@ test("lockDocument seals an ordinary note in place, keeping its filename", async
   plugin.onunload();
 });
 
-test("refreshVaultPaths detects locked notes with arbitrary filenames", async () => {
+test("classify detects a locked note with an arbitrary filename (no boot scan)", async () => {
   const { plugin, harness } = await boot();
   const { createKeyring } = await import("../src/core/keyring");
   const { sealNote } = await import("../src/core/format");
@@ -2775,10 +2775,14 @@ test("refreshVaultPaths detects locked notes with arbitrary filenames", async ()
   harness.files.set("Projects/plain-name.md", envelope);
   harness.files.set("Projects/normal.md", "# not encrypted\n");
 
-  await plugin.notes.refreshVaultPaths();
-
-  assert.equal(plugin.notes.isSealedPath("Projects/plain-name.md"), true, "envelope content detected");
-  assert.equal(plugin.notes.isSealedPath("Projects/normal.md"), false, "ordinary note stays ordinary");
+  // Nothing was read at boot: identity is resolved for one note on demand.
+  assert.equal(plugin.notes.isSealedPath("Projects/plain-name.md"), false, "unknown before classify");
+  const sealedFile = harness.app.vault.getAbstractFileByPath("Projects/plain-name.md");
+  const plainFile = harness.app.vault.getAbstractFileByPath("Projects/normal.md");
+  assert.equal(await plugin.notes.classify(sealedFile), "private", "envelope content detected");
+  assert.equal(await plugin.notes.classify(plainFile), "plain", "ordinary note stays ordinary");
+  assert.equal(plugin.notes.isSealedPath("Projects/plain-name.md"), true, "classified note is cached");
+  assert.equal(plugin.notes.isSealedPath("Projects/normal.md"), false, "ordinary note not cached");
   plugin.onunload();
 });
 
@@ -2790,7 +2794,7 @@ test("opening a locked note never registers a custom view and the marker is pres
   plugin.onunload();
 });
 
-test("a locked note stays recognised after a crash left its body as plaintext", async () => {
+test("a private note stays recognised after a crash left its body as plaintext", async () => {
   const { plugin, harness } = await boot();
   const { createKeyring } = await import("../src/core/keyring");
   const { generateRecoveryKey } = await import("../src/core/recovery");
@@ -2800,53 +2804,123 @@ test("a locked note stays recognised after a crash left its body as plaintext", 
     iterations: 100_000,
   });
   plugin.vaultIdentifier = vaultId;
-  await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "Start/base", "base");
+  const file = await plugin.notes.create(
+    { vaultId, kid: vaultId, keyring },
+    dek,
+    "Random/meeting-notes",
+    "meeting",
+  );
+  const shadowPath = `${file.path}.shadow`;
+  assert.ok(harness.files.has(shadowPath), "create writes the shadow the moment the note is revealed");
 
-  const path = "Random/meeting-notes.md";
-  harness.files.set(path, "plain text");
-  plugin.notes.markSealed(path);
-  // Simulate a crash while unlocked: the body is plaintext but the transient
-  // journal (written at reveal time) remembers the pending re-seal.
-  await plugin.notes.markRevealed(path);
-  harness.files.set(path, "# revealed after crash\n");
-  const journalPath = ".obsidian/plugins/sealed-note/revealed.json";
-  for (let i = 0; i < 50 && !(harness.files.get(journalPath) ?? "").includes(path); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  const journal = harness.files.get(journalPath) ?? "[]";
-  assert.ok(JSON.parse(journal).includes(path), "the revealed path is persisted to the journal");
+  // Simulate a crash while unlocked: the body is plaintext, the shadow still
+  // holds the original envelope (identity + wrapped key copy).
+  harness.files.set(file.path, "# revealed after crash\n");
 
-  // A fresh store in the same vault picks the path up without any envelope.
+  // A fresh store in the same vault resolves identity from the shadow alone.
   const { SealedNoteStore } = await import("../src/storage/sealed-note-store");
+  const { NoteKeyringStore } = await import("../src/storage/note-keyring-store");
   const reloaded = new SealedNoteStore(harness.app, ".obsidian/plugins/sealed-note");
-  await reloaded.refreshVaultPaths();
   assert.equal(
-    reloaded.isSealedPath(path),
-    true,
-    "registry survives restart even without an envelope in the body",
+    await reloaded.classify(harness.app.vault.getAbstractFileByPath(file.path)),
+    "private",
+    "the shadow keeps the note private across a restart",
   );
-  assert.ok(
-    (harness.files.get(journalPath) ?? "").includes(path),
-    "a genuinely revealed note keeps the journal alive",
-  );
+  assert.deepEqual(await reloaded.revealedNotePaths(), [file.path], "the crash leftover is discoverable");
+  const kr = await new NoteKeyringStore(harness.app, reloaded).load();
+  assert.equal(kr?.vaultId, vaultId, "the shadow's key copy is a live keyring source");
   plugin.onunload();
 });
 
-test("re-sealing removes the journal file: the steady state leaves nothing behind", async () => {
+test("re-sealing deletes the shadow: the steady state leaves nothing beside the note", async () => {
   const { plugin, harness } = await boot();
-  const journalPath = ".obsidian/plugins/sealed-note/revealed.json";
-  await plugin.notes.markRevealed("life/pending.md");
-  for (let i = 0; i < 50 && !harness.files.has(journalPath); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.ok(harness.files.has(journalPath), "revealing writes the journal");
+  const { createKeyring } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
 
-  await plugin.notes.markSealed("life/pending.md");
-  for (let i = 0; i < 50 && harness.files.has(journalPath); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.equal(harness.files.has(journalPath), false, "re-sealing deletes the journal file");
-  assert.equal(plugin.notes.isSealedPath("life/pending.md"), true, "the note stays registered");
+  const vaultId = "ac010000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "pw-shadow-123456", generateRecoveryKey(), {
+    iterations: 100_000,
+  });
+  const file = await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "life/pending", "pending");
+  const shadowPath = `${file.path}.shadow`;
+  assert.ok(harness.files.has(shadowPath), "create leaves a shadow while the body is plaintext");
+
+  await plugin.notes.markSealed(file.path);
+  assert.equal(harness.files.has(shadowPath), false, "re-sealing deletes the shadow file");
+  assert.equal(plugin.notes.isSealedPath(file.path), true, "the note stays private");
+  plugin.onunload();
+});
+
+test("a revealed-only vault finds its keyring in the note shadow (no loss warning)", async () => {
+  // The crash state after the blur-lock change: the only note is plaintext,
+  // so no body carries a key copy - but its shadow does. Startup must treat
+  // the vault as initialized without reading the whole vault.
+  const { buildHarness } = await import("./obsidian-stub");
+  const { harness } = buildHarness();
+  const { default: PluginClass } = await import("../src/main");
+  const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealNote } = await import("../src/core/format");
+
+  const vaultId = "a2000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "", generateRecoveryKey(), { iterations: 100_000 });
+  harness.files.set("life/apikey.md", "plaintext left by a crash\n");
+  harness.files.set(
+    "life/apikey.md.shadow",
+    await sealNote(dek, vaultId, vaultId, "older body", keyCopyFromKeyringData(keyring)),
+  );
+
+  const plugin = new PluginClass();
+  plugin.app = harness.app;
+  plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
+  await plugin.onload();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(await plugin.hasKeyring(), true, "the shadow's key copy counts as a live source");
+  assert.equal((plugin as any).lostKeyring, false, "no lost-keyring state");
+  const loaded = await plugin.unlockService.requireKeyring();
+  assert.equal(loaded.vaultId, vaultId, "the keyring loads from the note shadow");
+  assert.equal(await plugin.notes.isPrivatePath("life/apikey.md"), true, "the revealed note keeps its identity");
+  plugin.onunload();
+});
+
+test("a block-only plain note keeps a key-only shadow while sn1. remains", async () => {
+  const { plugin, harness } = await boot();
+  const { createKeyring } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+  const { sealInline, parseNoteEnvelope } = await import("../src/core/format");
+
+  const vaultId = "a3000000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "pw-block-123456", generateRecoveryKey(), {
+    iterations: 100_000,
+  });
+  const pill = await sealInline(dek, vaultId, "a secret in a pill");
+  const path = "life/plain-with-block.md";
+  harness.files.set(path, `normal text and ${pill}\n`);
+  await plugin.notes.markBlockKeySource(path, keyring);
+
+  const shadowPath = `${path}.shadow`;
+  assert.ok(harness.files.has(shadowPath), "the block-bearing plain note gets a shadow");
+  const envelope = parseNoteEnvelope(harness.files.get(shadowPath)!);
+  assert.equal(envelope?.keys?.vaultId, vaultId, "the shadow holds the wrapped key copy");
+  assert.equal(envelope?.data, "", "it is key-only: it carries no note ciphertext");
+
+  // Restart: the copy survives, but the note does NOT become a private note.
+  const { SealedNoteStore } = await import("../src/storage/sealed-note-store");
+  const { NoteKeyringStore } = await import("../src/storage/note-keyring-store");
+  const restarted = new SealedNoteStore(harness.app, ".obsidian/plugins/sealed-note");
+  assert.equal(
+    await restarted.classify(harness.app.vault.getAbstractFileByPath(path)),
+    "block",
+    "a key-only shadow never turns a plain note into a private one",
+  );
+  assert.equal(restarted.isSealedPath(path), false, "synchronous identity stays plain");
+  assert.equal((await new NoteKeyringStore(harness.app, restarted).load())?.vaultId, vaultId, "the copy is discoverable");
+
+  // The last block is decrypted -> nothing on disk needs the copy any more.
+  harness.files.set(path, "normal text and a secret in a pill\n");
+  await restarted.markBlockKeyRemoved(path);
+  assert.equal(harness.files.has(shadowPath), false, "the last block removes the shadow");
   plugin.onunload();
 });
 
@@ -2881,7 +2955,7 @@ test("a freshly created note keeps its keyring discoverable while unlocked", asy
   plugin.onunload();
 });
 
-test("a first-run note survives restart as a vault note (registry persisted at create)", async () => {
+test("a first-run note survives restart as a private note (shadow persisted at create)", async () => {
   const { plugin, harness } = await boot();
   const { createKeyring } = await import("../src/core/keyring");
   const { generateRecoveryKey } = await import("../src/core/recovery");
@@ -2892,22 +2966,20 @@ test("a first-run note survives restart as a vault note (registry persisted at c
   });
   plugin.vaultIdentifier = vaultId;
 
-  // Exactly what the first-run wizard does: create the note, then reveal it
-  // (and journal the born-revealed state, as newSealedNote does).
+  // Exactly what the first-run wizard does: create the note (which writes the
+  // shadow) and reveal it.
   const file = await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "life/test密文", "test密文");
   await plugin.revealBlank(file);
-  await plugin.notes.markRevealed(file.path);
 
-  // Restart: a fresh store over the same filesystem, scanning from disk only.
+  // Restart: a fresh store over the same filesystem, no boot scan.
   const { SealedNoteStore } = await import("../src/storage/sealed-note-store");
   const restarted = new SealedNoteStore(harness.app, ".obsidian/plugins/sealed-note");
-  await restarted.refreshVaultPaths();
-
   assert.equal(
-    restarted.isSealedPath(file.path),
-    true,
-    "the note is still a vault note after restart even though its body is plaintext",
+    await restarted.classify(harness.app.vault.getAbstractFileByPath(file.path)),
+    "private",
+    "the note is still private after restart even though its body is plaintext",
   );
+  assert.equal(restarted.isSealedPath(file.path), true, "identity is cached after classify");
   plugin.onunload();
 });
 
@@ -2923,9 +2995,10 @@ test("opening a leaked plaintext vault note re-seals it before it can be read", 
   });
   plugin.vaultIdentifier = vaultId;
   await plugin.keyringStore.save(keyring).catch(() => undefined);
-  // The journal knows the note (as after a crash), but its body is plaintext.
-  const path = "life/leaked.md";
-  await plugin.notes.markRevealed(path);
+  // A note left revealed by a crash: its body is plaintext, its shadow is the
+  // only thing that still says "private note".
+  const file = await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "life/leaked", "leaked");
+  const path = file.path;
   harness.files.set(path, "secret body that leaked");
   plugin.unlockService.requireKeyring = async () => keyring;
   plugin.unlockService.rememberKeyring(keyring); // what the real wizard does
@@ -2966,15 +3039,20 @@ test("demoting a suffixed private note yields a normal note that stays normal", 
   const plain = "Private/demote.md";
   assert.equal(harness.files.get(plain), "the content", "plaintext restored under a normal name");
   assert.equal(harness.files.has(file.path), false, "the .sealed.md file is gone");
-  assert.equal(plugin.notes.isSealedPath(plain), false, "no longer a vault note");
-  assert.ok(!plugin.notes.vaultNotePaths().includes(file.path), "old path out of the registry");
-  assert.ok(!plugin.notes.vaultNotePaths().includes(plain), "new path out of the registry");
+  assert.equal(await plugin.notes.isPrivatePath(plain), false, "no longer a private note");
+  assert.equal(harness.files.has(`${file.path}.shadow`), false, "the shadow is gone");
+  assert.equal(harness.files.has(`${plain}.shadow`), false, "no shadow at the new path either");
+  assert.ok(!plugin.notes.vaultNotePaths().includes(file.path), "old path out of the in-memory set");
+  assert.ok(!plugin.notes.vaultNotePaths().includes(plain), "new path out of the in-memory set");
 
-  // A restart must not resurrect it: the registry and content both say normal.
+  // A restart must not resurrect it: content and the absent shadow both say normal.
   const { SealedNoteStore } = await import("../src/storage/sealed-note-store");
   const restarted = new SealedNoteStore(harness.app, ".obsidian/plugins/sealed-note");
-  await restarted.refreshVaultPaths();
-  assert.equal(restarted.isSealedPath(plain), false, "demotion survives restart");
+  assert.equal(
+    await restarted.classify(harness.app.vault.getAbstractFileByPath(plain)),
+    "plain",
+    "demotion survives restart",
+  );
   plugin.onunload();
 });
 
@@ -3039,7 +3117,7 @@ test("a renamed envelope note (no suffix, not in registry) still unlocks - conte
   harness.files.delete(file.path);
   const renamed = "life/apikey.md";
   harness.files.set(renamed, body);
-  (plugin.notes as any).vaultPaths.delete(file.path);
+  (plugin.notes as any).knownPrivate.delete(file.path);
   assert.equal(plugin.notes.isSealedPath(renamed), false, "precondition: identity lost");
 
   let prompted = 0;
@@ -3297,7 +3375,7 @@ test("recovery finds the plaintext note left behind at its original path", async
 
   // "life/apikey.md" flattens to "life_apikey.md", the backup's note name:
   // exactly one unambiguous match, so it becomes the re-seal target.
-  const targets = (plugin as any).collectResealTargets(result) as Map<string, unknown>;
+  const targets = (await (plugin as any).collectResealTargets(result)) as Map<string, unknown>;
   assert.deepEqual([...targets.keys()], ["life/apikey.md"], "the leftover note is the re-seal target");
   plugin.onunload();
 });
@@ -3420,8 +3498,8 @@ test("boot: a live sealed note with keys is never flagged lost, even with stale 
   plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
   (plugin as any).lostRecheckMs = 10; // exercise the recheck path, keep the run fast
   await plugin.onload();
-  // detectLostKeyring is fire-and-forget; let it settle.
-  await new Promise((r) => setTimeout(r, 100));
+  // Startup reads nothing; the guard runs when a fresh keyring could be minted.
+  await (plugin as any).detectLostKeyring();
 
   assert.equal(await plugin.hasKeyring(), true, "the live note is a key source at boot");
   assert.equal((plugin as any).lostKeyring, false, "a healthy vault must not flag loss");
@@ -3458,7 +3536,7 @@ test("boot: a genuine keyring loss still warns after the recheck delay", async (
   plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
   (plugin as any).lostRecheckMs = 10;
   await plugin.onload();
-  await new Promise((r) => setTimeout(r, 100));
+  await (plugin as any).detectLostKeyring();
 
   assert.equal((plugin as any).lostKeyring, true, "a real loss survives the recheck");
   assert.equal(
@@ -3510,7 +3588,7 @@ test("a late-arriving key source clears the loss flag with a heal notice", async
   plugin.onunload();
 });
 
-test("the loss warning waits out two grace periods before firing", async () => {
+test("the loss check waits out two grace periods before firing", async () => {
   const { harness } = buildHarness();
   const { default: PluginClass } = await import("../src/main");
   const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
@@ -3527,13 +3605,10 @@ test("the loss warning waits out two grace periods before firing", async () => {
   plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
   (plugin as any).lostRecheckMs = 10;
   await plugin.onload();
-  // Inside the FIRST grace window: no flag, no warning yet.
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal((plugin as any).lostKeyring, false, "first window: not flagged yet");
-  // Both windows elapsed: a genuine loss finally warns.
-  for (let i = 0; i < 50 && !(plugin as any).lostKeyring; i++) {
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  const check = (plugin as any).detectLostKeyring() as Promise<void>;
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal((plugin as any).lostKeyring, false, "inside the first window: not flagged yet");
+  await check;
   assert.equal((plugin as any).lostKeyring, true, "flagged after both windows");
   assert.ok(
     harness.notices.some((n: string) => /Rebuild keyring/i.test(n)),
@@ -3542,29 +3617,25 @@ test("the loss warning waits out two grace periods before firing", async () => {
   plugin.onunload();
 });
 
-/* ---------------- boot registry rescan (content-cache race) --------------- */
+/* ---------------- lazy identity (no boot scan) --------------------------- */
 
-test("the post-layout rescan heals vault-note detection missed by the onload scan", async () => {
+test("identity is resolved when a note is opened, independent of the boot cache", async () => {
   // Real-app startup: onload runs while the vault content cache is still
-  // warming up, so the boot scan can see empty bodies. Once the layout is
-  // ready, the settled re-scan must recover the vault-note registry (which
-  // drives menus, seal/unseal and the keyring source pool).
+  // warming up. There is no boot scan to be fooled by it any more - identity
+  // is resolved for the one note the user opens, from its content.
   const { harness } = buildHarness();
   const { default: PluginClass } = await import("../src/main");
   const { createKeyring, keyCopyFromKeyringData } = await import("../src/core/keyring");
   const { generateRecoveryKey } = await import("../src/core/recovery");
   const { sealNote } = await import("../src/core/format");
   const path = "life/apikey.md";
-  // Simulate the warm-up window: reads return "" during the boot scan.
+  // Simulate the warm-up window: reads return "" during startup.
   harness.app.vault.cachedRead = async () => "";
   harness.app.vault.read = async () => "";
 
   const plugin = new PluginClass();
   plugin.app = harness.app;
   plugin.manifest = { id: "sealed-note", version: "2.3.0", dir: ".obsidian/plugins/sealed-note" };
-  (plugin as any).rescanDelayMs = 10;
-  const layoutCallbacks: Array<() => void> = [];
-  harness.app.workspace.onLayoutReady = (fn: () => void) => layoutCallbacks.push(fn);
   await plugin.onload();
 
   const vaultId = "e4000000-2222-4333-8444-555555555555";
@@ -3573,17 +3644,12 @@ test("the post-layout rescan heals vault-note detection missed by the onload sca
   // Cache warms up: reads now return real content.
   harness.app.vault.cachedRead = async (f: any) => harness.files.get(f.path) ?? "";
   harness.app.vault.read = async (f: any) => harness.files.get(f.path) ?? "";
-  assert.deepEqual(plugin.notes.vaultNotePaths(), [], "the onload scan missed it");
 
-  for (const fn of layoutCallbacks) fn(); // layout ready
-  for (let i = 0; i < 50 && plugin.notes.vaultNotePaths().length === 0; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.deepEqual(
-    plugin.notes.vaultNotePaths(),
-    [path],
-    "the rescan recovered the vault-note registry",
-  );
-  assert.equal(await plugin.hasKeyring(), true, "the healed registry exposes the key source");
+  assert.deepEqual(plugin.notes.vaultNotePaths(), [], "nothing was read at startup");
+
+  const file = harness.app.vault.getAbstractFileByPath(path);
+  assert.equal(await plugin.notes.healIdentity(file), true, "opening the note resolves it from content");
+  assert.deepEqual(plugin.notes.vaultNotePaths(), [path], "the note is now known");
+  assert.equal(await plugin.hasKeyring(), true, "and it is a key source");
   plugin.onunload();
 });

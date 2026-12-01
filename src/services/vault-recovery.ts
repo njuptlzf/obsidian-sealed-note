@@ -12,7 +12,7 @@
 
 import { t } from "../i18n";
 import { App, normalizePath } from "obsidian";
-import { KeyCopy, NoteEnvelope, noteBodyState, parseNoteEnvelope } from "../core/format";
+import { KeyCopy, NoteEnvelope, parseNoteEnvelope } from "../core/format";
 import {
   KeyringData,
   formatKeyringFromCopy,
@@ -65,13 +65,12 @@ export class VaultRecoveryService {
     const out: RecoveryCandidate[] = [];
 
     for (const file of files) {
-      // Notes and payload files both carry key copies; the store owns the rule.
-      if (!this.notes.isKeySourcePath(file.path)) continue;
+      // A private note is identified by content, not by its name: in-place
+      // notes keep any filename. This is an explicit recovery action, so it
+      // is allowed to read the vault; shadows carry the same key copy while
+      // their note is revealed.
+      if (file.extension !== "md" && !this.notes.isShadowPath(file.path)) continue;
       try {
-        if (this.notes.isSealedPath(file.path)) {
-          const noteRaw = await this.app.vault.read(file).catch(() => "");
-          if (noteBodyState(noteRaw) !== "sealed") continue;
-        }
         const envelope = await this.notes.tryReadEnvelope(file);
         if (!envelope?.keys) continue;
         out.push({ path: file.path, envelope, keyCopy: envelope.keys });

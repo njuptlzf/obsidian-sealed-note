@@ -7,6 +7,17 @@
  * Unlocking replaces the body with bare plaintext; locking replaces it with
  * the envelope again.
  *
+ * While a note is unlocked its body carries no envelope, so identity and the
+ * wrapped key copy would be gone from disk. A sibling shadow file
+ * (`<note>.shadow`, NOT a .md file) holds the envelope bytes for exactly that
+ * window: it is written once at unlock, deleted on re-seal / delete / demote,
+ * and never refreshed on autosave. A crash therefore leaves plaintext + shadow,
+ * which the next open recognises and re-seals.
+ *
+ * There is no boot scan. Identity is content-based and resolved lazily for the
+ * one note a user opens or clicks; `.sealed.md` and the in-memory set only make
+ * repeated checks cheap.
+ *
  * Invariants: cipher bytes are backed up before an overwrite, plaintext never
  * is, and body writes go through vault.modify so the Obsidian editor buffer
  * stays in sync with disk.
@@ -15,9 +26,9 @@
 import { t } from "../i18n";
 import { App, TFile, normalizePath } from "obsidian";
 import {
+  FORMAT_NOTE,
   KeyCopy,
   NoteEnvelope,
-  looksLikeNoteEnvelope,
   noteBodyState,
   openNote,
   parseNoteEnvelope,
@@ -30,6 +41,8 @@ import { Err } from "../util/errors";
 import { log } from "../util/log";
 
 export const SEALED_EXTENSION = "sealed.md";
+/** Sibling file that carries a note's envelope while the note is plaintext. */
+export const SHADOW_SUFFIX = ".shadow";
 const KEEP_BACKUPS = 5;
 
 export interface EnvelopeSource {
@@ -46,23 +59,19 @@ export class SealedNoteStore {
   /** per-path write chain: two saves of one file must never interleave */
   private readonly writeChains = new Map<string, Promise<void>>();
   /**
-   * Ordinary notes locked in place keep their filename, so the `.sealed.md`
-   * suffix alone cannot identify them. This set is the content-detected
-   * registry: populated at startup by scanning note bodies, and updated on
-   * lock/reveal/create/delete. Callers get a synchronous isSealedPath while
-   * the source of truth remains the envelope in each note.
+   * Paths recognised as private THIS SESSION (from `.sealed.md`, a note body
+   * envelope, or a note-kind shadow). Purely a cache: content and the shadow
+   * file remain the sources of truth, so nothing is lost by an empty set at
+   * boot. It makes the many synchronous call sites (menus, lock loops) cheap.
    */
-  private readonly vaultPaths = new Set<string>();
+  private readonly knownPrivate = new Set<string>();
   /**
-   * Paths whose body is CURRENTLY plaintext and still belongs to a private
-   * note - i.e. notes that were unlocked and not yet re-sealed. Persisted as
-   * a transient journal (revealed.json) that exists ONLY while entries
-   * remain: unlock writes it, re-seal removes it, a clean run deletes it.
-   * The steady state leaves no plugin-side file behind; only the crash
-   * window (plaintext on disk, hooks never ran) keeps the journal alive so
-   * the next boot can recognise and offer to re-seal those notes.
+   * Plain notes whose body holds sn1. ciphertext blocks. Block payloads carry
+   * no key copy (they must stay short), so such a note keeps a key-only shadow
+   * alive until its last block is decrypted. The set is rebuilt lazily by
+   * classify() - it is never needed for identity.
    */
-  private readonly revealedPaths = new Set<string>();
+  private readonly blockKeyPaths = new Set<string>();
 
   constructor(
     private readonly app: App,
@@ -71,8 +80,40 @@ export class SealedNoteStore {
 
   /* ---------------- paths ------------------------------------------------- */
 
+  /** True only for notes this session already proved private (or suffixed). */
   isSealedPath(path: string): boolean {
-    return this.vaultPaths.has(path) || path.toLowerCase().endsWith(`.${SEALED_EXTENSION}`);
+    return this.knownPrivate.has(path) || path.toLowerCase().endsWith(`.${SEALED_EXTENSION}`);
+  }
+
+  isShadowPath(path: string): boolean {
+    return path.toLowerCase().endsWith(SHADOW_SUFFIX);
+  }
+
+  withExtension(path: string): string {
+    return this.isSealedPath(path) ? path : `${path}.${SEALED_EXTENSION}`;
+  }
+
+  /** `<dir>/<name>.md` -> `<dir>/<name>.md.shadow`, in the SAME folder. */
+  shadowPathFor(notePath: string): string {
+    return `${notePath}${SHADOW_SUFFIX}`;
+  }
+
+  /** Synchronous, filesystem-map based: is there a shadow for this note? */
+  hasShadow(notePath: string): boolean {
+    return this.app.vault.getAbstractFileByPath(this.shadowPathFor(notePath)) !== null;
+  }
+
+  /** Note paths that currently have a shadow file (cheap: file list only). */
+  shadowNotePaths(): string[] {
+    return this.app.vault
+      .getFiles()
+      .filter((f) => this.isShadowPath(f.path))
+      .map((f) => f.path.slice(0, -SHADOW_SUFFIX.length));
+  }
+
+  /** Every note path this session proved private. */
+  privateNotePaths(): string[] {
+    return [...this.knownPrivate];
   }
 
   /** Leftover of the removed permanent index, cleaned up once at boot. */
@@ -80,163 +121,197 @@ export class SealedNoteStore {
     return normalizePath(`${this.pluginDir}/vault-notes.json`);
   }
 
-  /** Path of the transient re-seal journal, inside the plugin's own dir. */
-  private get revealedJournalPath(): string {
+  /** Leftover of the removed transient journal. */
+  private get legacyJournalPath(): string {
     return normalizePath(`${this.pluginDir}/revealed.json`);
   }
 
   /**
-   * Rebuild the registry at startup. Locked notes are found by content scan
-   * (the envelope in the body is the only truth about identity); notes left
-   * revealed by a crash are found through the transient journal. Stale
-   * journal entries (file gone, or re-sealed meanwhile) are pruned, and an
-   * empty journal means the file is deleted outright.
+   * Remove files left behind by older builds. Deliberately does NOT read any
+   * note: nothing here rebuilds the identity registry.
    */
-  async refreshVaultPaths(): Promise<void> {
-    this.vaultPaths.clear();
-    this.revealedPaths.clear();
-    // Older builds persisted a permanent path index here; delete it once.
-    try {
-      if (await this.app.vault.adapter.exists(this.legacyIndexPath)) {
-        await this.app.vault.adapter.remove(this.legacyIndexPath);
-        this.log.info("legacy_index_removed", {});
-      }
-    } catch {
-      /* best effort */
-    }
-    // The journal is deliberately loaded before the scan: revealed notes have
-    // no envelope, so the scan alone can never see them.
-    const journal = new Set(await this.loadRevealedJournal());
-    let revealed = 0;
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (file.path.toLowerCase().endsWith(`.${SEALED_EXTENSION}`)) {
-        this.vaultPaths.add(file.path);
-        continue;
-      }
+  async cleanLegacyState(): Promise<void> {
+    for (const path of [this.legacyIndexPath, this.legacyJournalPath]) {
       try {
-        const raw = await this.app.vault.cachedRead(file);
-        if (looksLikeNoteEnvelope(raw)) {
-          this.vaultPaths.add(file.path);
-          continue;
-        }
-        // Plaintext body: only the journal can vouch for it.
-        if (journal.has(file.path)) {
-          this.vaultPaths.add(file.path);
-          this.revealedPaths.add(file.path);
-          revealed++;
+        if (await this.app.vault.adapter.exists(path)) {
+          await this.app.vault.adapter.remove(path);
+          this.log.info("legacy_state_removed", { path });
         }
       } catch {
-        // unreadable file: leave it out, it cannot be opened either
+        /* best effort */
       }
     }
-    await this.persistRevealedJournal();
-    // files/count make boot-time cache races visible: if `files` is much
-    // larger than what produced `count`, reads came back empty during onload.
-    this.log.info("vault_paths_scanned", {
-      count: this.vaultPaths.size,
-      files: this.app.vault.getMarkdownFiles().length,
-      revealed,
+  }
+
+  /* ---------------- shadows ----------------------------------------------- */
+
+  /** A shadow is a note shadow when it carries ciphertext, not just a key. */
+  private shadowKind(envelope: NoteEnvelope): "note" | "block" {
+    return (envelope.data ?? "") !== "" ? "note" : "block";
+  }
+
+  private async readShadow(notePath: string): Promise<NoteEnvelope | null> {
+    try {
+      const raw = await this.app.vault.adapter.read(this.shadowPathFor(notePath));
+      return parseNoteEnvelope(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Write the envelope bytes captured right before a body became plaintext. */
+  private async writeShadow(notePath: string, envelopeBody: string): Promise<void> {
+    const envelope = parseNoteEnvelope(envelopeBody);
+    if (!envelope) return; // nothing worth keeping; identity stays content-based
+    await this.chainWrite(this.shadowPathFor(notePath), async () => {
+      await this.app.vault.adapter.write(this.shadowPathFor(notePath), envelopeBody);
     });
   }
 
-  /** Read the transient journal; missing or corrupt yields an empty list. */
-  private async loadRevealedJournal(): Promise<string[]> {
-    try {
-      const raw = await this.app.vault.adapter.read(this.revealedJournalPath);
-      const paths: unknown = JSON.parse(raw) as unknown;
-      if (!Array.isArray(paths)) return [];
-      return paths.filter((p): p is string => typeof p === "string");
-    } catch {
-      return []; // no journal: steady state, nothing is revealed
-    }
+  async deleteShadow(notePath: string): Promise<void> {
+    const path = this.shadowPathFor(notePath);
+    await this.chainWrite(path, async () => {
+      try {
+        if (await this.app.vault.adapter.exists(path)) await this.app.vault.adapter.remove(path);
+      } catch (error) {
+        this.log.warn("shadow_delete_failed", { path, error: String(error) });
+      }
+    });
   }
+
+  /* ---------------- classification ---------------------------------------- */
 
   /**
-   * Write the journal through the per-path chain. Empty set deletes the file:
-   * the steady state leaves no plugin-side file behind.
+   * Resolve what one note is, reading only that note (and its shadow).
+   * "private": envelope body, or a revealed body with a note-kind shadow.
+   * "block":   ordinary note holding sn1. ciphertext, shadow is key-only.
+   * "plain":   everything else.
+   * Unknown paths stay unknown until someone asks - there is no boot scan.
    */
-  private persistRevealedJournal(): Promise<void> {
-    return this.chainWrite(this.revealedJournalPath, async () => {
-      try {
-        if (this.revealedPaths.size === 0) {
-          await this.app.vault.adapter.remove(this.revealedJournalPath).catch(() => undefined);
-          return;
-        }
-        const dir = this.pluginDir;
-        if (dir && !(await this.app.vault.adapter.exists(dir))) {
-          await this.app.vault.adapter.mkdir(dir);
-        }
-        await this.app.vault.adapter.write(
-          this.revealedJournalPath,
-          JSON.stringify([...this.revealedPaths].sort(), null, 2),
-        );
-      } catch (error) {
-        this.log.warn("revealed_journal_write_failed", { error: String(error) });
+  async classify(file: TFile): Promise<"private" | "block" | "plain"> {
+    if (file.path.toLowerCase().endsWith(`.${SEALED_EXTENSION}`)) {
+      this.knownPrivate.add(file.path);
+      return "private";
+    }
+    const raw = await this.app.vault.cachedRead(file).catch(() => "");
+    if (noteBodyState(raw) === "sealed" && parseNoteEnvelope(raw)) {
+      this.knownPrivate.add(file.path);
+      return "private";
+    }
+    const shadow = await this.readShadow(file.path);
+    if (shadow) {
+      if (this.shadowKind(shadow) === "note") {
+        this.knownPrivate.add(file.path);
+        return "private";
       }
-    });
+      this.blockKeyPaths.add(file.path);
+      return "block";
+    }
+    return "plain";
   }
 
-  /** A note's body became plaintext (unlock). Journal it for crash safety. */
-  async markRevealed(path: string): Promise<void> {
-    if (!this.vaultPaths.has(path)) {
-      // Revealing requires a previous envelope; register defensively anyway
-      // so isSealedPath stays synchronous-correct during the unlocked window.
-      this.vaultPaths.add(path);
-    }
-    this.revealedPaths.add(path);
-    await this.persistRevealedJournal();
-  }
-
-  /** Register a path after sealing a note in place. Awaited by create(). */
-  async markSealed(path: string): Promise<void> {
-    this.vaultPaths.add(path);
-    if (this.revealedPaths.delete(path)) {
-      // Only rewrite when the journal actually changed: create() and backup
-      // restore call this for notes that were never revealed.
-      await this.persistRevealedJournal();
-    }
+  /** True when this path is a private note (any state: locked or revealed). */
+  async isPrivatePath(path: string): Promise<boolean> {
+    if (this.isSealedPath(path)) return true;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) return false;
+    return (await this.classify(file)) === "private";
   }
 
   /**
    * Content is the source of truth for what a private note IS; the suffix and
-   * the registry are only how we recognise it cheaply. A note can lose both
-   * while keeping its envelope: renamed outside the plugin (sync client,
-   * another device, a lost rename event), or registered before a crash wiped
-   * the index. When that happens, the body itself still says "sealed" - so
-   * re-register from the content instead of treating the note as ordinary.
-   * Returns true when the note was healed (or already known).
+   * the in-memory set are only how we recognise it cheaply. A note can lose
+   * both while keeping its envelope or its shadow (renamed outside the plugin,
+   * another device, a crash). Re-register from content instead of treating the
+   * note as ordinary. Returns true when the note is private.
    */
   async healIdentity(file: TFile): Promise<boolean> {
     if (this.isSealedPath(file.path)) return true;
-    // Only a parseable envelope counts. A plaintext body is NOT registered:
-    // it may be an ordinary note, and a leaked revealed note is handled by
-    // the plugin's re-seal safety net, not by silently changing its identity.
-    // cachedRead: this runs on open/modify for EVERY note, so it must not
-    // force a disk read.
-    const raw = await this.app.vault.cachedRead(file).catch(() => "");
-    if (noteBodyState(raw) !== "sealed") return false;
-    if (!parseNoteEnvelope(raw)) return false;
-    await this.markSealed(file.path);
-    this.log.info("identity_healed_from_content", { path: file.path });
-    return true;
+    if ((await this.classify(file)) === "private") {
+      this.log.info("identity_healed_from_content", { path: file.path });
+      return true;
+    }
+    return false;
   }
 
-  /** Every known vault note path. */
+  /** Every known private note path (this session's cache). */
   vaultNotePaths(): string[] {
-    return [...this.vaultPaths];
+    return [...this.knownPrivate];
   }
 
   /**
-   * Paths the journal says are private notes currently sitting in plaintext
-   * (a quit or crash interrupted the re-seal). The keyring has no live source
-   * while these exist, so recovery uses the list to put them back.
+   * Private notes whose body is currently plaintext because a quit or crash
+   * interrupted the re-seal. Found through shadows only (bounded by the number
+   * of currently unlocked notes), never by scanning the vault.
    */
-  revealedNotePaths(): string[] {
-    return [...this.revealedPaths];
+  async revealedNotePaths(): Promise<string[]> {
+    const out: string[] = [];
+    for (const notePath of this.shadowNotePaths()) {
+      const shadow = await this.readShadow(notePath);
+      if (!shadow || this.shadowKind(shadow) !== "note") continue;
+      const file = this.app.vault.getAbstractFileByPath(notePath);
+      if (!(file instanceof TFile)) continue;
+      // vault.read, not cachedRead: this runs at startup, where the content
+      // cache can still return "" and make a sealed note look revealed.
+      const raw = await this.app.vault.read(file).catch(() => "");
+      if (this.isRevealedText(raw)) out.push(notePath);
+    }
+    return out;
+  }
+
+  /* ---------------- identity bookkeeping ---------------------------------- */
+
+  /** A note's body became plaintext (unlock). Shadow it for crash safety. */
+  async markRevealed(path: string, envelopeBody?: string): Promise<void> {
+    this.knownPrivate.add(path);
+    let body = envelopeBody;
+    if (body === undefined) {
+      const file = this.app.vault.getAbstractFileByPath(path);
+      body = file instanceof TFile ? await this.app.vault.read(file).catch(() => "") : "";
+    }
+    await this.writeShadow(path, body);
+  }
+
+  /** Register a path after sealing a note in place; drops the shadow. */
+  async markSealed(path: string): Promise<void> {
+    this.knownPrivate.add(path);
+    this.blockKeyPaths.delete(path);
+    await this.deleteShadow(path);
+  }
+
+  /** Drop a path when a note is deleted, demoted, or permanently unlocked. */
+  async unmarkSealed(path: string): Promise<void> {
+    this.knownPrivate.delete(path);
+    this.blockKeyPaths.delete(path);
+    await this.deleteShadow(path);
   }
 
   /**
-   * Every sealed backup that carries a key copy, newest stamp per original
+   * Carry identity (and the shadow file) across a user rename. Only when the
+   * old path was a private note: a plain note renamed to bar.md must not become
+   * one, and a demoted note must stay demoted.
+   */
+  async renameVaultPath(oldPath: string, newPath: string): Promise<void> {
+    const wasPrivate = this.knownPrivate.delete(oldPath);
+    const wasBlock = this.blockKeyPaths.delete(oldPath);
+    if (wasPrivate) this.knownPrivate.add(newPath);
+    if (wasBlock) this.blockKeyPaths.add(newPath);
+    if (!wasPrivate && !wasBlock) return;
+    // A shadow is a separate file: Obsidian's rename moves only the note.
+    const from = this.shadowPathFor(oldPath);
+    const to = this.shadowPathFor(newPath);
+    await this.chainWrite(to, async () => {
+      try {
+        if (await this.app.vault.adapter.exists(from)) {
+          await this.app.vault.adapter.rename(from, to);
+        }
+      } catch (error) {
+        this.log.warn("shadow_rename_failed", { from, to, error: String(error) });
+      }
+    });
+  }
+
+  /** Every sealed backup that carries a key copy, newest stamp per original
    * note name. The backup dir is where the ciphertext goes when the live note
    * is revealed, deleted, or renamed away - recovery must look here too, or
    * the loss warning points at an action that can never find anything.
@@ -305,37 +380,47 @@ export class SealedNoteStore {
     return (await this.listSealedBackups()).length > 0;
   }
 
-  /** Drop a path when a note is deleted or permanently unlocked. */
-  async unmarkSealed(path: string): Promise<void> {
-    const changed = this.vaultPaths.delete(path);
-    if (this.revealedPaths.delete(path)) await this.persistRevealedJournal();
-    if (!changed) {
-      this.log.warn("unmark_unknown_path", { path });
-    }
-  }
-
   /**
-   * Carry registry and journal membership across a user rename. Only when the
-   * old path was registered: a plain note renamed to bar.md must not become a
-   * vault note, and a demoted note must stay demoted.
+   * A plain note now holds sn1. ciphertext, so the key copy must survive on
+   * disk for it (block payloads carry none). A key-only shadow (empty cipher
+   * field) provides it WITHOUT making this note look private. Idempotent.
    */
-  renameVaultPath(oldPath: string, newPath: string): Promise<void> {
-    const was = this.vaultPaths.delete(oldPath);
-    if (was) this.vaultPaths.add(newPath);
-    if (this.revealedPaths.delete(oldPath)) {
-      this.revealedPaths.add(newPath);
-      return this.persistRevealedJournal();
-    }
-    return Promise.resolve();
+  async markBlockKeySource(path: string, keyring: KeyringData): Promise<void> {
+    if (this.knownPrivate.has(path) || this.blockKeyPaths.has(path)) return;
+    const existing = await this.readShadow(path);
+    if (existing && this.shadowKind(existing) === "note") return; // note shadow already carries the key
+    const body = serializeNoteEnvelope({
+      format: FORMAT_NOTE,
+      kid: keyring.vaultId,
+      salt: "",
+      iv: "",
+      data: "",
+      keys: keyCopyFromKeyringData(keyring),
+    });
+    this.blockKeyPaths.add(path);
+    await this.writeShadow(path, body);
   }
 
-  /** Every locked note carries a key copy in its own body. */
-  isKeySourcePath(path: string): boolean {
-    return this.isSealedPath(path);
+  /** The last block on this note is gone: stop holding a copy for it. */
+  async markBlockKeyRemoved(path: string): Promise<void> {
+    if (!this.blockKeyPaths.delete(path)) return;
+    const shadow = await this.readShadow(path);
+    if (shadow && this.shadowKind(shadow) === "block") await this.deleteShadow(path);
   }
 
-  withExtension(path: string): string {
-    return this.isSealedPath(path) ? path : `${path}.${SEALED_EXTENSION}`;
+  /** Refresh a shadow's wrapped copy after a credential change. */
+  async updateShadowKeyCopy(notePath: string, copy: KeyCopy): Promise<void> {
+    const path = this.shadowPathFor(notePath);
+    await this.chainWrite(path, async () => {
+      try {
+        const raw = await this.app.vault.adapter.read(path);
+        const envelope = parseNoteEnvelope(raw);
+        if (!envelope) return;
+        await this.app.vault.adapter.write(path, serializeNoteEnvelope({ ...envelope, keys: copy }));
+      } catch (error) {
+        this.log.warn("shadow_key_copy_update_failed", { path, error: String(error) });
+      }
+    });
   }
 
   /* ---------------- create ------------------------------------------------ */
@@ -359,13 +444,12 @@ export class SealedNoteStore {
     if (!sealed) throw Err.io(t("error.envelopeFail"));
 
     await this.ensureFolder(normalized);
-    const file = await this.app.vault.create(normalized, serializeNoteEnvelope(sealed));
-    // Persist, not just remember: the body is revealed immediately after
-    // creation, so the envelope (and with it the suffix-free identity of this
-    // note) exists on disk only for a moment. If the registry were only
-    // rebuilt from bodies at next boot, a renamed or crash-revealed note would
-    // silently stop being a vault note.
-    await this.markSealed(normalized);
+    const body = serializeNoteEnvelope(sealed);
+    const file = await this.app.vault.create(normalized, body);
+    // The note is revealed immediately after creation, so the envelope must
+    // also exist in the shadow: without it the restarted vault would see a
+    // plaintext note with no identity (and, for the first note, no key copy).
+    await this.markRevealed(normalized, body);
     this.log.info("sealed_note_created", { path: normalized });
     return file;
   }
@@ -464,6 +548,8 @@ export class SealedNoteStore {
     const raw = await this.app.vault.read(file);
     if (this.isRevealedText(raw)) return; // idempotent unlock
     const plaintext = await this.readPlaintext(file, dek, vaultId);
+    // Capture the envelope (identity + wrapped key) BEFORE it is overwritten.
+    await this.markRevealed(file.path, raw);
     await this.chainWrite(file.path, () => this.app.vault.modify(file, serializeNotePlain(plaintext)));
     this.log.info("note_revealed", { path: file.path });
   }
@@ -552,6 +638,7 @@ export class SealedNoteStore {
 
   /* ---------------- detection --------------------------------------------- */
 
+  /** True when the note's own body (or suffix) says private. Content based. */
   async isSealedFile(file: TFile): Promise<boolean> {
     if (file.extension !== "md") return false;
     if (this.isSealedPath(file.path)) return true;
