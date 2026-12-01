@@ -434,6 +434,45 @@ test("unsealed: empty and whitespace-only fences are not sealed targets", () => 
   assert.equal(findUnsealedBlocks(src).length, 0);
 });
 
+test("fenced scanning: a damaged fence does not swallow the next block", () => {
+  const cipher = "sn1." + "E".repeat(60);
+  // The first block's closing fence lost two backticks; the second block is
+  // intact and still holds plaintext.
+  const doc = [
+    "```encrypted_txt",
+    cipher,
+    "`",
+    "",
+    "prose",
+    "",
+    "```encrypted_txt",
+    "PLAINTEXT",
+    "```",
+    "",
+  ].join("\n");
+
+  const fences = findFencedBlocks(doc);
+  assert.equal(fences.length, 1, "the damaged block is not reported as a fenced block");
+  assert.equal(fences[0]!.payload, "PLAINTEXT", "the block after the damage is still recognised");
+
+  const unsealed = findUnsealedBlocks(doc);
+  assert.equal(unsealed.length, 1, "the later plaintext block is still a seal target");
+  assert.equal(unsealed[0]!.payload, "PLAINTEXT");
+});
+
+test("decryptAll: a damaged closing fence falls back to the inline payload", async () => {
+  const svc = new EncryptionService(() => VAULT);
+  const dek = newDek();
+  const payload = await sealInline(dek, VAULT, "recovered secret");
+  const doc = ["```encrypted_txt", payload, "`", "", "prose", ""].join("\n");
+
+  const out = await svc.decryptAll(dek, doc);
+  assert.equal(out.failed, 0, "nothing is reported as undecryptable");
+  assert.equal(out.inline, 1, "the bare payload is handled by the inline pass");
+  assert.ok(out.text.includes("recovered secret"), "the ciphertext is recovered, not abandoned");
+  assert.ok(out.text.includes("prose"), "surrounding text survives");
+});
+
 test("sealUnsealedBlocks: round trips through decryptAll, language preserved", async () => {
   const svc = new EncryptionService(() => VAULT);
   const dek = newDek();
@@ -879,6 +918,46 @@ test("guard: ciphertext in a plain note survives stray keystrokes", async () => 
     changes: { from: fenceStart, to: fenceStart + 70, insert: "plaintext replacement" },
   });
   assert.equal(swap.docChanged, true, "no userEvent: the plugin's own write lands");
+});
+
+test("guard: a damaged fence keeps the payload locked and the note editable", async () => {
+  const { sealedCipherRanges, ciphertextGuard } = await import("../src/editor/ciphertext-guard");
+  const { EditorState, Transaction } = await import("@codemirror/state");
+  const cipher = "sn1." + "D".repeat(60);
+
+  // Closing fence backspaced from ``` down to a single backtick.
+  const damagedClose = ["intro", "", "```encrypted_txt", cipher, "`", "", "outro prose", ""].join("\n");
+  const ranges = sealedCipherRanges(damagedClose);
+  assert.equal(ranges.length, 1, "the payload is still protected");
+  assert.ok(damagedClose.slice(ranges[0]!.from, ranges[0]!.to).includes(cipher), "range covers the payload");
+  assert.ok(
+    ranges[0]!.to <= damagedClose.indexOf("outro prose"),
+    "range stops at the damaged fence instead of running to the end of the note",
+  );
+
+  const state = EditorState.create({ doc: damagedClose, extensions: ciphertextGuard() });
+  const prose = state.update({
+    changes: { from: damagedClose.indexOf("outro prose"), insert: "new " },
+    annotations: Transaction.userEvent.of("input"),
+  });
+  assert.equal(prose.docChanged, true, "text after the damaged fence stays editable");
+  const wipe = state.update({
+    changes: { from: damagedClose.indexOf(cipher), to: damagedClose.indexOf(cipher) + cipher.length },
+    annotations: Transaction.userEvent.of("delete.content"),
+  });
+  assert.equal(wipe.docChanged, false, "the payload cannot be deleted");
+
+  // Opening fence backspaced from ``` down to a single backtick.
+  const damagedOpen = ["intro", "", "`encrypted_txt", cipher, "```", "", "outro prose", ""].join("\n");
+  const ranges2 = sealedCipherRanges(damagedOpen);
+  assert.equal(ranges2.length, 1, "bare payload still guarded");
+  assert.ok(damagedOpen.slice(ranges2[0]!.from, ranges2[0]!.to).includes(cipher));
+  const state2 = EditorState.create({ doc: damagedOpen, extensions: ciphertextGuard() });
+  const wipe2 = state2.update({
+    changes: { from: damagedOpen.indexOf(cipher), to: damagedOpen.indexOf(cipher) + cipher.length },
+    annotations: Transaction.userEvent.of("delete.content"),
+  });
+  assert.equal(wipe2.docChanged, false, "the payload cannot be deleted through a damaged opening fence");
 });
 
 /* ------------------------------------------------------------------ */

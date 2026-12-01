@@ -296,7 +296,19 @@ export interface FencedBlock {
   whole: string;
 }
 
-const fenceRe = /^([ \t]*)```([A-Za-z0-9_]*)[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/gm;
+/**
+ * Both fences must be real fence lines and the body may not contain one.
+ *
+ * Without those two limits a fence the user damaged down to one backtick has
+ * no terminator of its own, so the scanner would accept the NEXT block's
+ * opening fence as the closing one and swallow everything in between: the
+ * damaged block could not be decrypted (its "payload" is no longer an sn1
+ * payload) and any plaintext block inside the swallowed span would never be
+ * sealed. Rejecting the match keeps the damaged region byte-for-byte alone and
+ * lets the remaining blocks be found normally.
+ */
+const fenceRe =
+  /^([ \t]*)```([A-Za-z0-9_]*)[ \t]*\r?\n((?:(?!```)[\s\S])*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/gm;
 
 export function findFencedBlocks(source: string): FencedBlock[] {
   const out: FencedBlock[] = [];

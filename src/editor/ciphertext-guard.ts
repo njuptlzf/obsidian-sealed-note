@@ -153,6 +153,30 @@ export function envelopeChangeFilter(tr: Transaction): boolean {
 }
 
 /**
+ * Offset just past the block whose body starts at `bodyStart`.
+ *
+ * Walks the body line by line and stops at the first fence-ish line - three
+ * backticks, or the one/two-backtick remnant of a fence the user damaged.
+ * Using plain `indexOf("```")` instead would let a damaged closing fence run
+ * the protected range to the end of the document (locking the rest of the
+ * note) or across a later block (swallowing it into one span).
+ */
+function blockEnd(text: string, bodyStart: number): number {
+  let lineStart = bodyStart;
+  while (lineStart < text.length) {
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl < 0 ? text.length : nl;
+    // A fence line holds nothing but backticks, optionally a language.
+    if (/^`{1,}[A-Za-z0-9_]*$/.test(text.slice(lineStart, lineEnd).trim())) {
+      return nl < 0 ? text.length : nl + 1;
+    }
+    if (nl < 0) return text.length;
+    lineStart = nl + 1;
+  }
+  return text.length;
+}
+
+/**
  * Cipher payload regions inside an ordinary note body - the fragile bytes a
  * stray keystroke would destroy beyond recovery: fenced `sn1.*` blocks and
  * inline `sn1.*` payloads. Empty fences (a pending seal the user is typing)
@@ -174,17 +198,14 @@ export function sealedCipherRanges(text: string): Array<{ from: number; to: numb
     const m = langRe.exec(text);
     if (!m) break;
     const bodyStart = m.index + m[0].length;
-    const close = text.indexOf("```", bodyStart);
-    const bodyEnd = close < 0 ? text.length : close;
-    if (text.slice(bodyStart, bodyEnd).includes(`${INLINE_VERSION}.`)) {
-      out.push({
-        from: m.index,
-        to: close < 0 ? text.length : text.indexOf("\n", bodyEnd) < 0 ? text.length : text.indexOf("\n", bodyEnd) + 1,
-      });
+    const end = blockEnd(text, bodyStart);
+    if (text.slice(bodyStart, end).includes(`${INLINE_VERSION}.`)) {
+      out.push({ from: m.index, to: end });
     }
     // Always advance, even for a malformed/adjacent fence, or exec() would
-    // rediscover the same opening marker forever.
-    pos = Math.max(m.index + m[0].length, bodyEnd + 1);
+    // rediscover the same opening marker forever. `end` is already at the
+    // start of the next line, so an adjacent block is not skipped.
+    pos = Math.max(m.index + m[0].length, end);
     if (pos >= text.length) break;
   }
 
