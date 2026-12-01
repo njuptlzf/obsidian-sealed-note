@@ -18,8 +18,9 @@ An Obsidian plugin that encrypts **only the notes and fragments you choose** —
 
 - **Only what you mark is encrypted** — whole notes, private blocks (` ```encrypted_txt ` fences in normal notes), and inline `sn1.…` fragments. The rest of the vault stays plain and searchable. A quick guide for blocks lives in the plugin settings under *Notes*.
 - **Password can be reset, never recovered** — anyone claiming to recover your password either deceives you or kept a backdoor. Here the recovery key rewraps the same data key; note content is never re-encrypted.
-- **No keyring file, no sidecar** — the wrapped key lives in the `keys` field of every locked note's own body, so it syncs with your notes and any one note can unlock the whole vault. There is no `sealed-data/` folder and no annotation to maintain. In the steady state no separate key file exists; only while a note is unlocked (or a plain note holds `sn1.` blocks) does a temporary `<note>.shadow` sit next to the note — see *The shadow file* below. Startup reads no notes at all: only the note you open is read.
-- **Lock any note in place, on demand** — right-click any Markdown note → *Private note…*. The plugin reads just that one note, then unlocks it (if locked) or locks it in place (if plain). The filename stays exactly as it is; only the body becomes ciphertext. No custom view, no renamed copy. *Turn this private note into a normal note* remains in the command palette.
+- **No keyring file, no sidecar** — the wrapped key lives in the `keys` field of every locked note's own body, so it syncs with your notes and any one note can unlock the whole vault. There is no `sealed-data/` folder and no annotation to maintain.
+- **Lock any note in place** — right-click any Markdown note → *Lock this document in place*. The filename stays exactly as it is; only the body becomes ciphertext. No custom view, no renamed copy.
+- **Turn any note into a private note in place** — right-click any Markdown note → *Lock this document in place*: same filename, only the body becomes ciphertext. *Turn this private note into a normal note* removes the protection in one step.
 - **Native Markdown editing** — a locked note opens in the normal editor showing its ciphertext. Unlock writes plaintext **in place** into the note's own body: source mode, live preview, immersive mode and every editor command work as usual. There is never a second plaintext file on disk.
 - **Ciphertext cannot be damaged by accident** — while the buffer holds an envelope, typing, pasting, dropping and undo are refused at the editor level (content-based, any filename), and a banner at the top offers *Unlock and edit*. Sealed `sn1.…` blocks and inline payloads inside ORDINARY notes are protected the same way, region by region: the rest of the note stays editable, but keystrokes that would touch the ciphertext are refused and the payload is marked with a dashed underline and a tooltip. One stray keystroke can never corrupt a note into undecryptability.
 - **Three unlock modes, switchable any time** — password only, TOTP only, or password + TOTP as strict two-factor (no password-only door exists in that mode). The recovery key is always the last-resort channel.
@@ -28,70 +29,6 @@ An Obsidian plugin that encrypts **only the notes and fragments you choose** —
 - **Desktop & mobile** — depends only on Web Crypto, no Node API.
 
 > 📖 Crypto principles, glossary and architecture: **[docs/CRYPTO.md](docs/CRYPTO.md)** · TOTP internals: **[docs/TOTP-PRINCIPLE.md](docs/TOTP-PRINCIPLE.md)**
-
----
-
-## Architecture overview
-
-```
-┌────────────────────── Human credential layer ───────────────────────────┐
-│                                                                          │
-│   Master password (in your head)   Recovery key (on paper)   TOTP seed  │
-│        │                              │                          │      │
-│        │ you set                      │ randomBytes(20)          │      │
-│        │ never stored                 │ 52 chars                 │      │
-└────────┼──────────────────────────────┼──────────────────────────┼──────┘
-         │                              │                          │
-         │ credentialFor() with domain prefix (sn-pwd| / sn-rec| / sn-totp|)
-         ▼                              ▼                          ▼
-   PBKDF2-HMAC-SHA512 × 600,000 + per-slot independent salt
-         │                              │                          │
-         ▼                              ▼                          ▼
-┌──────────────── Envelope layer (inside every locked note's own body) ──┐
-│                                                                          │
-│   slot.password     slot.recovery      slot.totp    slot.password-totp   │
-│   ┌──────────┐      ┌──────────┐      ┌────────┐    ┌──────────┐       │
-│   │KEK→DEK   │      │KEK→DEK   │      │KEK→DEK  │    │KEK→DEK   │       │
-│   └──────────┘      └──────────┘      └────────┘    └──────────┘       │
-│                                                                          │
-│   Any one box opens → same DEK (32 bytes. Never kept in the open,       │
-│   unchanged across credential rotations)                                │
-│   AAD = sealed-note|keyring|vaultId|slot|gen  → prevents cross-vault /  │
-│   cross-slot / rollback tampering                                       │
-└──────────────────────────────┬──────────────────────────────────────────┘
-                               │ HKDF-SHA256 (domain isolation per object)
-                               ▼
-┌────────────────────────── Object layer ────────────────────────────────┐
-│                                                                          │
-│  ① Private note body = ciphertext envelope (becomes plaintext on unlock, │
-│     any original filename when locked in place)                          │
-│  ② ```encrypted_txt``` block inside an ordinary note                    │
-│  ③ Inline pill `sn1.<base64>`                     Ctrl+click → clipboard│
-│                                                                          │
-│  All three share the same DEK's different HKDF subkeys, per-file/per-    │
-│  position independent salt and IV                                        │
-└──────────────────────────────┬──────────────────────────────────────────┘
-                               │
-         ┌─────────────────────┼─────────────────────┐
-         ▼                     ▼                     ▼
-┌──────────────────────┐ ┌──────────────────┐ ┌────────────────────┐
-│ Vault on disk        │ │ Local-only store  │ │ Cloud sync          │
-│ Private note body    │ │ Device key (wraps │ │ Remotely Save/Git/ │
-│ = envelope / plain   │ │ the seed)         │ │ Obsidian Sync       │
-│ <note>.shadow        │ │ seedRef (wrapped  │ │ → note + shadow     │
-│ (temporary while     │ │ seed)             │ │   travel together   │
-│  unlocked, encrypted)│ │ in-memory session  │ │                    │
-│ backups/ (cipheronly)│ │ DEK               │ │                    │
-│ No boot scan         │ │                    │ │                    │
-└──────────────────────┘ └──────────────────┘ └────────────────────┘
-                               │
-                               ▼
-                  tools/decrypt.html (offline, no network)
-                  Paste any locked-note body (or <note>.shadow) + password
-                  / recovery key → plaintext
-```
-
-**One-sentence walkthrough**: each credential wraps the same DEK (envelope layer) → the DEK is split by HKDF into subkeys (object layer) → ciphertext and key boxes live together inside note bodies, so they sync and travel as one. While a note is unlocked its body cannot carry a key copy, so an encrypted `<note>.shadow` sits beside it and is deleted on lock — there is no boot scan; a note is classified only when you open or right-click it. The local device key exists solely so you do not re-derive when TOTP / device key is available.
 
 ---
 
@@ -134,9 +71,9 @@ TOTP-only works from day one — no master password needed. The recovery key is 
 
 ### Private notes (whole-note encryption)
 
-1. Create a note via the ribbon icon or the command palette, **or** right-click any existing Markdown note → *Private note…*. New notes get `.sealed.md` from the wizard; notes locked in place keep their original filename. The key is verified **before** anything changes; cancel creates nothing.
-   - **Renaming and moving are safe** — the ciphertext is inside the file itself, so nothing can be separated from it. Locked notes are recognised by their envelope content alone, not by their filename, and no persistent state file is kept; renaming does not change the name you chose. (While a note is unlocked, a transient encrypted `<note>.shadow` sits beside it — see *The shadow file*.)
-2. Opening a locked note shows the ciphertext in the native editor. Reading view shows a **locked card** (🔒 *This note is encrypted*) instead of a blank page. Double-click the card or choose **Private note…** from the file menu; the credential prompt happens only when you choose to unlock.
+1. Create a note via the ribbon icon or the command palette, **or** right-click any existing Markdown note → *Lock this document in place*. New notes get `.sealed.md` from the wizard; notes locked in place keep their original filename. The key is verified **before** anything changes; cancel creates nothing.
+   - **Renaming and moving are safe** — the ciphertext is inside the file itself, so nothing can be separated from it. Locked notes are recognised by their envelope content alone, not by their filename, and no local state file is kept; renaming does not change the name you chose.
+2. Opening a locked note shows the ciphertext in the native editor. Reading view shows a **locked card** (🔒 *This note is encrypted*) instead of a blank page. Double-click the card or choose **Unlock and edit** from the file menu; the credential prompt happens only when you choose to unlock.
 3. Unlock replaces the body with **bare plaintext**: no ID comment, no annotation, nothing to maintain. Source mode, live preview, immersive mode and every editor command work as usual.
 4. **When it locks is decided by the lock policy** (table below). Locking encrypts the latest content and replaces the very same body with the envelope, then drops the key from memory. Obsidian's own autosave handles the plaintext while you edit; there is no second file to sync.
 5. Opening a locked note never pops a dialog or steals any pane — the credential prompt happens only when you choose to unlock.
@@ -155,11 +92,11 @@ Settings → Sealed Note → **When an unlocked note re-locks**:
 - "Switch window" means Obsidian loses focus (Alt+Tab, switching apps).
 - The cost of "don't lock when switching": at the middle tier, notes whose tab is still open keep plaintext in the `.sealed.md` body (indexed/synced) until you close that tab, lock manually, or quit Obsidian.
 
-> 🔒 **One file, no sidecar, no annotation** — in the steady state. A locked `.sealed.md` body is the encrypted envelope itself (an HTML comment wrapping JSON, rendered as a locked card in reading view). Unlocking swaps it for bare plaintext; locking swaps it back. There is no `sealed-data/` directory, no `.sealedpayload` file, no `sealed-note:ref` comment. The only extra file ever created is the transient `<note>.shadow` beside an unlocked note (see above); it is deleted on lock and holds no plaintext.
+> 🔒 **One file, no sidecar, no annotation.** A locked `.sealed.md` body is the encrypted envelope itself (an HTML comment wrapping JSON, rendered as a locked card in reading view). Unlocking swaps it for bare plaintext; locking swaps it back. There is no `sealed-data/` directory, no `.sealedpayload` file, no `sealed-note:ref` comment, and nothing you must avoid deleting.
 >
 > ⚠️ **The one window:** while unlocked, plaintext lives in the note body and is indexed and synced. That is the honest boundary of application-layer in-place editing. Unlock only when editing; the configured policy (default: lock on focus loss) re-seals it for you. If Obsidian crashes while unlocked, the plaintext body is left untouched — nothing is silently wiped, and the next lock seals it with the real key.
 >
-> Sync locked notes as you would any note. One file is the whole note, so there is nothing extra to remember to sync — the transient shadow of an unlocked note syncs along with it automatically.
+> Sync locked notes as you would any note. One file is the whole note, so there is nothing extra to remember to sync.
 
 **Deleting a note** deletes its ciphertext with it, since they are the same file. Ordinary file backup / version history is the recovery path, exactly as for any other note.
 
@@ -190,33 +127,9 @@ Select text → right-click → **Encrypt selection** → becomes `` `sn1.xxx` `
 | --- | --- |
 | Source-mode editor (any note) | Decrypt document / Encrypt selection / Decrypt selection / Decrypt selection to clipboard. While the body is ciphertext the editor is read-only by design. |
 | File tree → **folder** | New private note (created in that folder, like native "New note") |
-| File tree (any Markdown note) | **Private note…** — reads this one note, then unlocks it (locked) or locks it in place (plain); Decrypt document makes a plaintext copy / decrypts all blocks |
+| File tree (locked note) | Unlock and edit / Lock / Turn into a normal note; Decrypt document makes a plaintext copy |
+| File tree (plain Markdown note) | Lock this document in place; Decrypt document decrypts all blocks in place |
 | Reading-mode block / pill | Click → unlock dialog per configured method → show original |
-
----
-
-## The shadow file (`<note>.shadow`)
-
-In the steady state the plugin directory holds no key file, and no extra file sits beside a note. Two situations force a temporary **shadow**:
-
-1. **A whole note is unlocked** — the body is bare plaintext, so the envelope (and the key copy inside it) is gone from that note.
-2. **An ordinary note contains private blocks** — an `sn1.` payload stores salt + iv + ciphertext only, with **no key copy** (that is what keeps a pill short).
-
-The plugin then writes `<note>.shadow` **next to the note** (for example `life/apikey.md.shadow`). Its content is the envelope captured just before unlocking, including the wrapped key. It is not a `.md` file, so it never shows up as a note, and it syncs with the vault like any other attachment.
-
-| Created when | Kept while | Deleted when |
-| --- | --- | --- |
-| a note is unlocked / created | until that note is re-sealed (or deleted / demoted) | on re-seal |
-| a plain note holds `sn1.` ciphertext (registered on first unlock/seal) | that note still has ciphertext blocks | the last block is decrypted or removed |
-| a note is renamed | the shadow follows the rename | same as above |
-
-The shadow is written once, at unlock, and never refreshed while you edit — the body holds the latest text. **There is no boot scan:** the plugin reads only the note you open. A plaintext body with a shadow beside it is still a private note, so the next open asks for the credential before sealing it back. The file menu always shows one entry, **Private note…**, which reads just that note on click and then either unlocks it or locks it.
-
-**What it buys:** if Obsidian crashes with the only note unlocked, or a vault's only private content is blocks, the next start still recognises the keyring and shows the normal unlock prompt (the credential is still required) — no "no keyring, rebuild from a backup" loop. It is not a second key: it is the same wrapped key, kept on disk only while a body cannot carry it.
-
-**Privacy:** the shadow holds an encrypted envelope, never plaintext, and lives in the note's folder, so it travels with your notes to other devices.
-
-> Think of WPS's shadow file: present while editing, deleted on close. The difference is that it stores an encrypted envelope, not the document.
 
 ---
 
@@ -309,7 +222,7 @@ A compatibility test runs the actual HTML to make sure it produces the same resu
 
 ### If a note gets damaged
 
-There is no annotation to lose: the ciphertext is the note. (The only transient extra file, `<note>.shadow`, exists just while a note is unlocked and is recreated from the envelope on the next unlock, so it never needs manual care.) Recovery is ordinary file recovery:
+There is no annotation or sidecar to lose: the ciphertext is the note. Recovery is ordinary file recovery:
 
 1. **Version control (best):** Git or a history-capable sync tool restores the `.sealed.md` to a good version — lossless and automatic.
 2. **Recovery key:** if the envelope's key copy is intact but the credential is forgotten, use the recovery key through the normal unlock flow. If an external editor replaced the envelope with text, the plugin encrypts that text on next unlock and backs up the old bytes first.
