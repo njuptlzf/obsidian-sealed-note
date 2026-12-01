@@ -1,6 +1,8 @@
 # 设计稿：单文件正文信封（方案 B）
 
-状态：已决策，待实施。对应版本：2.0.0（破坏性格式变更）。
+状态：**已实施，且后续已演进**。对应版本：2.0.0（破坏性格式变更）。本文保留为当时的设计记录；
+当前实现以 [CRYPTO.md](CRYPTO.md) 为准，特别是：启动时**不扫描全库**（§4.2 的启动扫描已被"打开时按需识别"取代），
+解锁期间的私密身份与密钥副本由笔记同目录的 `<笔记>.shadow` 承载（CRYPTO.md 4.0b），密钥来源也不再限定 `.sealed.md` 后缀。
 基线：master `22a3b6c`（v1.2.0）。分析工具：cbm 图谱，索引 freshness `current`。
 
 ## 1. 决策背景
@@ -104,15 +106,15 @@ v1 的双文件架构里，payload 不是编辑器打开的文件，所以用 `w
 
 v1 的 `flushNote`（`main.ts:1249-1277`）在解锁态把明文加密写进 payload，正文保持明文。v2 没有第二个位置可写：**解锁态磁盘正文就是明文，这是用户已确认接受的应用层边界**。因此 `flushNote` 退化为无操作（保留函数签名与调用链，避免动生命周期钩子），唯一真正写密文的时刻是锁定（`reSealNote`）。这也消除了 autosave 与锁定时写同一文件的竞态。
 
-### 4.2 启动扫描：明文态提示
+### 4.2 明文态识别（已改为按需，无启动扫描）
 
-启动时扫描 `.sealed.md`，`noteBodyState` 判为 `revealed` 的记录到列表并提示"N 篇笔记当前是明文态"。不自动写回（自动加密会在用户无密钥时失败或打断编辑）。下次锁定走正常 `reSealNote` 把它加密成信封即可。用户已明确接受解锁态明文落盘的边界。
+启动时不读取任何笔记。打开或右键某一篇时按内容判定：正文是信封 → 私密笔记（锁定态）；正文是明文且同目录存在 note 类型的 `<笔记>.shadow` → 私密笔记（解锁态）；否则是普通笔记。崩溃遗留的解锁态笔记在下次打开时先要凭据再封回去。不自动写回的理由不变（自动加密会在用户无密钥时失败或打断编辑）。
 
 默认 `lockPolicy: blur` 保证离开笔记即锁，正常关闭时 `onunload` re-seal，因此"所有笔记都解锁"只在崩溃时可能出现，是可接受的边界。
 
 ## 5. keyring 来源改造
 
-- `NoteKeyringStore.sources`（`note-keyring-store.ts:55-74`）：从"扫描 payload + 带 ref 的 note（去重）"改为"扫描所有 `.sealed.md` 的正文信封，取 `keys` 字段"，去重逻辑删除。
+- `NoteKeyringStore.sources`（`note-keyring-store.ts`）：从"扫描 payload + 带 ref 的 note（去重）"改为"读影子文件 + 已识别为私密的笔记正文信封，取 `keys` 字段"；启动发现按需进行（影子 → 按修改时间从新到旧的第一篇信封），不扫全库。
 - `VaultRecoveryService.findCandidates`（`vault-recovery.ts:50-73`）：同样改为扫描正文信封。
 - `KeyCopyRefreshService.refreshAll`（`key-copy-refresh.ts:48-113`）：删除"跳过有 ref 的 note"分支，逐个更新正文信封的 `keys` 字段。
 - `SealedNoteStore.updateKeyCopy`（`sealed-note-store.ts:252-272`）：删除 payload 分支与 ref 分支，只保留 `atomicWrite(file, serializeNoteEnvelope(updated))`。
