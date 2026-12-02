@@ -237,6 +237,28 @@
   font-size: 0.9em;
 }
 
+/* The per-card delete button sits INLINE, right after the "encrypted" label -
+   deliberately away from the top-right corner where Obsidian parks its own
+   "edit this block" button, so the two can't be confused or mis-clicked. */
+.sealed-block-delete {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  font-size: 1.05em;
+  line-height: 1;
+  padding: 2px 7px;
+  margin-left: 6px;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+.sealed-block-delete:hover {
+  color: var(--text-error, #e5484d);
+  background: var(--background-modifier-hover);
+}
+
 .sealed-status-warn {
   color: var(--text-warning, #d9a441);
   font-weight: 600;

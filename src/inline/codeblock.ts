@@ -13,6 +13,7 @@ import { openInline } from "../core/format";
 import { describeError } from "../util/errors";
 import { log } from "../util/log";
 import { t } from "../i18n";
+import { ConfirmModal } from "../ui/modals";
 
 const logInline = log.child("inline");
 
@@ -76,7 +77,52 @@ async function renderEncryptedBlock(
     setIcon(label, "lock");
     label.createSpan({ text: ` ${t("block.encrypted", { n: payload.length })}` });
     label.addEventListener("click", () => void decrypt());
+    addDeleteButton(plugin, card, ctx, payload);
   };
+
+  const confirmAndDelete = async (): Promise<void> => {
+    // The credential gates destruction, not decryption: a block the key can no
+    // longer open is exactly the one the user may need to remove.
+    const dek = await plugin.unlockService.dekFor(ctx.sourcePath, {
+      subject: ctx.sourcePath.split("/").pop() ?? "",
+    });
+    if (!dek) return;
+    const ok = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        plugin.app,
+        {
+          title: t("block.deleteTitle"),
+          body: t("block.deleteConfirmBody"),
+          confirmText: t("block.deleteConfirmOk"),
+          danger: true,
+        },
+        resolve,
+      ).open();
+    });
+    if (!ok) return;
+    await plugin.removeEncryptedBlock(ctx.sourcePath, payload);
+  };
+
+  // The X on the card: unlock, confirm, and the fenced block leaves the file.
+  // It renders INLINE right after the label - Obsidian's native "edit this
+  // block" button owns the card's top-right corner on hover, and the two must
+  // never compete for the same click.
+  function addDeleteButton(
+    plugin: SealedNotePlugin,
+    host: HTMLElement,
+    ctx: MarkdownPostProcessorContext,
+    payload: string,
+  ): void {
+    const btn = host.createEl("button", { cls: "sealed-block-delete" });
+    btn.setText("×");
+    btn.setAttribute("title", t("block.delete"));
+    btn.setAttribute("aria-label", t("block.delete"));
+    btn.addEventListener("click", (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void confirmAndDelete();
+    });
+  }
 
   const decrypt = async () => {
     try {

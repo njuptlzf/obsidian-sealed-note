@@ -16,6 +16,7 @@ import {
   TFile,
   TFolder,
   WorkspaceLeaf,
+  editorInfoField,
   normalizePath,
 } from "obsidian";
 
@@ -33,12 +34,24 @@ import { ConfirmModal, RecoveryKeyModal, SetupModal, UnlockModal } from "./ui/mo
 import { registerEncryptedCodeBlocks } from "./inline/codeblock";
 import { registerInlinePayloads } from "./inline/postprocessor";
 import { registerLockedMarker } from "./notes/locked-marker";
-import { ciphertextGuard, openCiphertextSyncWindow, setCiphertextGuardUnlockHandler } from "./editor/ciphertext-guard";
+import {
+  ciphertextGuard,
+  openCiphertextSyncWindow,
+  setCiphertextGuardUnlockHandler,
+  setCiphertextGuardUnlockedProbe,
+} from "./editor/ciphertext-guard";
 import { generateRecoveryKey } from "./core/recovery";
 import { createKeyring, createKeyringWithoutPassword, formatKeyringFromCopy, keyFingerprint, newVaultId, SLOT_PASSWORD, SLOT_TOTP, SLOT_PASSWORD_TOTP, SLOT_RECOVERY, KeyringData, setSlot } from "./core/keyring";
 import { describeError, Err, SealedNoteError } from "./util/errors";
 import { log, setLogLevel } from "./util/log";
-import { findInlinePayloads, findUnsealedBlocks, looksLikeNoteEnvelope } from "./core/format";
+import {
+  INLINE_VERSION,
+  findFencedBlocks,
+  findInlinePayloads,
+  findUnsealedBlocks,
+  looksLikeNoteEnvelope,
+  noteBodyState,
+} from "./core/format";
 import { TotpSetupModal } from "./ui/totp-modal";
 import { CandidatePickerModal, SecretPromptModal } from "./ui/recovery-modals";
 import { UnlockModeModal, PasswordPromptModal } from "./ui/mode-modals";
@@ -224,6 +237,13 @@ export default class SealedNotePlugin extends Plugin {
     setCiphertextGuardUnlockHandler(() => {
       const file = this.app.workspace.getActiveFile();
       if (file) void this.guard(() => this.unlockNote(file));
+    });
+    // An active unlock session lifts the ciphertext guard's whole-block
+    // deletion ban (partial payload edits stay refused): the user has
+    // authenticated, so removing a sealed block must be possible.
+    setCiphertextGuardUnlockedProbe((state) => {
+      const file = state.field(editorInfoField, false)?.file;
+      return !!file && this.isUnlocked(file.path);
     });
     this.registerEditorExtension(ciphertextGuard());
 
@@ -681,6 +701,17 @@ export default class SealedNotePlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "discard-ciphertext",
+      name: t("cmd.discard.name"),
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || file.extension !== "md") return false;
+        if (!checking) void this.guard(() => this.discardCiphertext(file));
+        return true;
+      },
+    });
+
+    this.addCommand({
       id: "show-recovery-key",
       name: t("cmd.recovery.name"),
       callback: () => void this.guard(() => this.showRecoveryKey()),
@@ -801,6 +832,12 @@ export default class SealedNotePlugin extends Plugin {
               .setTitle(t("cmd.demote.name"))
               .setIcon("file-minus")
               .onClick(() => void this.guard(() => this.demoteToPlain(file))),
+          );
+          menu.addItem((item) =>
+            item
+              .setTitle(t("cmd.discard.name"))
+              .setIcon("trash-2")
+              .onClick(() => void this.guard(() => this.discardCiphertext(file))),
           );
         } else {
           menu.addItem((item) =>
@@ -2049,6 +2086,125 @@ export default class SealedNotePlugin extends Plugin {
     new Notice(t("notice.demoted", { path: finalPath }), 8000);
     this.log.info("note_demoted", { from: file.path, to: finalPath });
     this.refreshStatusBar();
+  }
+
+  /**
+   * Discard ciphertext that cannot be opened: a sealed note's body envelope,
+   * or every encrypted block and inline payload in an ordinary note. The
+   * user confirms first, then proves the credential before any write (same
+   * rule as demoting - discarding without the key would let anyone strip a
+   * stolen sync copy). This is the only self-service exit for ciphertext
+   * that decrypts to a DecryptError - dead ciphertext is dead weight, and the
+   * file tree never protected whole-file deletion anyway. The plugin cannot
+   * tell "damaged" from "intact but unopenable" (AEAD refuses both alike), so
+   * this command deliberately treats them the same.
+   */
+  async discardCiphertext(file: TFile | null): Promise<void> {
+    if (!file || file.extension !== "md") return;
+
+    const raw = await this.app.vault.read(file);
+    const sealed = noteBodyState(raw) === "sealed";
+    const blocks = findFencedBlocks(raw).filter((b) => b.payload.startsWith(`${INLINE_VERSION}.`));
+    const inline = findInlinePayloads(raw);
+    if (!sealed && blocks.length === 0 && inline.length === 0) {
+      new Notice(t("notice.noCipherToDiscard"));
+      return;
+    }
+
+    const ok = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: t("menu.discardTitle"),
+          body: t("notice.discardConfirmBody"),
+          confirmText: t("notice.discardConfirmOk"),
+          danger: true,
+        },
+        resolve,
+      ).open();
+    });
+    if (!ok) return;
+
+    const dek = await this.unlockService.dekFor(file.path, { subject: file.basename });
+    if (!dek) return;
+
+    // Strip: an envelope body becomes empty; ordinary notes lose their
+    // ciphertext blocks and payloads and keep the prose. A fence the user
+    // damaged below three backticks is not a block for the scanner (by
+    // design), but its bare sn1 payload still matches the inline scan; the
+    // leftover fence-line remnant is plain text the user deletes by hand.
+    let text = raw;
+    if (sealed) {
+      text = "";
+    } else {
+      for (const block of [...blocks].reverse()) {
+        text = text.slice(0, block.start) + text.slice(block.end);
+      }
+      for (const p of [...findInlinePayloads(text)].reverse()) {
+        text = text.slice(0, p.start) + text.slice(p.end);
+      }
+    }
+
+    let finalPath = file.path;
+    if (/\.sealed(\.md)?$/i.test(file.path)) {
+      finalPath = normalizePath(file.path.replace(/\.sealed\.md$/i, ".md").replace(/\.sealed$/i, ".md"));
+      if (this.app.vault.getAbstractFileByPath(finalPath)) {
+        throw Err.io(t("error.fileExists", { path: finalPath }));
+      }
+      await this.markSelfWrite(file.path, () => this.app.vault.rename(file, finalPath));
+      await this.notes.renameVaultPath(file.path, finalPath);
+    }
+    const target = this.app.vault.getAbstractFileByPath(finalPath);
+    if (!(target instanceof TFile)) return;
+    await this.markSelfWrite(finalPath, () => this.app.vault.modify(target, text));
+    await this.notes.unmarkSealed(finalPath);
+
+    this.sessions.lock(file.path);
+    this.sessions.lock(finalPath);
+    this.unlockedLeaves.delete(file.path);
+    this.unlockedLeaves.delete(finalPath);
+    new Notice(t("notice.discarded", { path: finalPath }), 8000);
+    this.log.info("ciphertext_discarded", { from: file.path, to: finalPath });
+    this.refreshStatusBar();
+  }
+
+  /**
+   * Remove ONE encrypted fenced block from a note, addressed by its payload
+   * (the card in reading view carries it, so a stale line number can never
+   * delete the wrong span). The unlock-session exemption makes whole-block
+   * deletion legal in the editor; this programmatic write passes the filters
+   * as a remote transaction anyway. A damaged fence the scanner cannot pair
+   * falls back to removing the bare payload span; anything else reports
+   * "not found" instead of guessing.
+   */
+  async removeEncryptedBlock(sourcePath: string, payload: string): Promise<boolean> {
+    const file = this.app.vault.getAbstractFileByPath(sourcePath);
+    if (!(file instanceof TFile)) return false;
+    const raw = await this.app.vault.read(file);
+    const wanted = payload.replace(/[\s\r\n\t]+/g, "");
+
+    let text: string | null = null;
+    for (const block of findFencedBlocks(raw)) {
+      if (block.payload.replace(/[\s\r\n\t]+/g, "") !== wanted) continue;
+      text = raw.slice(0, block.start) + raw.slice(block.end);
+      break;
+    }
+    if (text === null) {
+      for (const p of findInlinePayloads(raw)) {
+        if (p.payload !== wanted) continue;
+        text = raw.slice(0, p.start - (raw[p.start - 1] === "`" ? 1 : 0)) + raw.slice(p.end + (raw[p.end] === "`" ? 1 : 0));
+        break;
+      }
+    }
+    if (text === null) {
+      new Notice(t("notice.blockNotFound"), 6000);
+      return false;
+    }
+
+    await this.markSelfWrite(sourcePath, () => this.app.vault.modify(file, text));
+    this.log.info("block_removed", { path: sourcePath, payloadLength: wanted.length });
+    new Notice(t("notice.blockDeleted"));
+    return true;
   }
 
   async decryptDocument(file: TFile): Promise<void> {

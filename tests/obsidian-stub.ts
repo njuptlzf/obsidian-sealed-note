@@ -6,6 +6,8 @@
  * in-memory vault so note round trips can be exercised for real.
  */
 
+import { StateField } from "@codemirror/state";
+
 export interface Registered {
   commands: any[];
   views: Map<string, Function>;
@@ -611,6 +613,16 @@ export function buildHarness(): { obsidian: any; harness: Harness } {
 /* The plugin imports these by name, so the stub must expose them as    */
 /* real exports (not just properties of a namespace object).           */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Obsidian's editorInfoField carries per-editor MarkdownFileInfo (file,
+ * editor). The stub registers no value in test editor states; the plugin
+ * reads it with a fallback, so a missing field resolves to "not unlocked".
+ */
+export const editorInfoField: any = StateField.define<any>({
+  create: () => null,
+  update: (value) => value,
+});
 
 const _shared = buildHarness();
 export const Plugin = (_shared.obsidian as any).Plugin;

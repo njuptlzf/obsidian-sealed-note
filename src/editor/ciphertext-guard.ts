@@ -85,6 +85,18 @@ export function setCiphertextGuardUnlockHandler(handler: () => void): void {
   unlockHandler = handler;
 }
 
+// Unlock-state probe. The plugin answers "is this editor's note unlocked right
+// now?" per transaction start state (it resolves the file via Obsidian's
+// editorInfoField and its session cache); the guard stays free of Obsidian
+// imports and the tests can inject a stub.
+let unlockedProbe: ((state: EditorState) => boolean) | null = null;
+
+export function setCiphertextGuardUnlockedProbe(
+  probe: ((state: EditorState) => boolean) | null,
+): void {
+  unlockedProbe = probe;
+}
+
 class LockedBannerWidget extends WidgetType {
   toDOM(): HTMLElement {
     const box = createDiv({ cls: "sealed-editor-banner" });
@@ -224,7 +236,10 @@ export function sealedCipherRanges(text: string): Array<{ from: number; to: numb
  * The fence/payload layer for ordinary notes. Unlike the envelope layer the
  * document stays editable - only user changes that INTERSECT a ciphertext
  * region are refused (typing next to a block, editing other lines and even
- * editing the fence's own indentation all pass). Programmatic writes, the
+ * editing the fence's own indentation all pass). While the note's unlock
+ * session is active (unlockedProbe), a change that removes a ciphertext
+ * region WHOLE passes too - deleting a sealed block after unlocking is the
+ * sanctioned path; partial overlaps stay refused. Programmatic writes, the
  * sync window and seal/decrypt rewrites pass untouched.
  */
 export function cipherRangesChangeFilter(tr: Transaction): boolean {
@@ -234,6 +249,7 @@ export function cipherRangesChangeFilter(tr: Transaction): boolean {
   if (!tr.annotation(Transaction.userEvent)) return true;
   const ranges = tr.startState.field(cipherRangesField, false);
   if (!ranges || ranges.length === 0) return true;
+  const unlocked = unlockedProbe?.(tr.startState) ?? false;
   let hit = false;
   tr.changes.iterChanges((fromA, toA) => {
     if (hit) return;
@@ -242,6 +258,12 @@ export function cipherRangesChangeFilter(tr: Transaction): boolean {
       // fence (from === to === r.from) is still inside the protected span,
       // so use inclusive-start semantics.
       if (fromA < r.to && toA >= r.from) {
+        // An unlocked note may remove a ciphertext block WHOLE (the user
+        // authenticated for it, and whole-block removal cannot leave
+        // half-damaged ciphertext behind). A change that only partially
+        // overlaps a payload would corrupt the survivor, so it stays
+        // refused even while unlocked.
+        if (unlocked && fromA <= r.from && toA >= r.to) continue;
         hit = true;
         return;
       }

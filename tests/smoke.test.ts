@@ -3056,6 +3056,195 @@ test("demoting a suffixed private note yields a normal note that stays normal", 
   plugin.onunload();
 });
 
+test("discarding ciphertext turns a damaged sealed note into an ordinary empty note", async () => {
+  const { plugin, harness } = await boot();
+  const { Modal, findByText } = await import("./obsidian-stub");
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const { createKeyring } = await import("../src/core/keyring");
+  const { generateRecoveryKey } = await import("../src/core/recovery");
+
+  const vaultId = "c5040000-2222-4333-8444-555555555555";
+  const { keyring, dek } = await createKeyring(vaultId, "pw-discard-12345", generateRecoveryKey(), {
+    iterations: 100_000,
+  });
+  plugin.vaultIdentifier = vaultId;
+  const file = await plugin.notes.create({ vaultId, kid: vaultId, keyring }, dek, "life/dead", "dead");
+
+  // Damage the envelope the way a stray edit would: corrupt bytes INSIDE the
+  // base64 payload (JSON stays parseable, AES-GCM will refuse to decrypt).
+  const body = harness.files.get(file.path)!;
+  const damaged = body.replace(/[A-Za-z0-9+/=]{60,}/, (m) => m.slice(0, 24) + "zzzz-corrupted" + m.slice(40));
+  assert.notEqual(damaged, body, "the envelope payload was actually corrupted");
+  harness.files.set(file.path, damaged);
+  plugin.unlockService.dekFor = async () => dek;
+  plugin.unlockService.requireKeyring = async () => keyring;
+
+  (Modal as any).drive = true;
+  try {
+    const done = plugin.discardCiphertext({ path: file.path, basename: "dead", extension: "md" } as any);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const modal = harness.registered.modals[harness.registered.modals.length - 1];
+    assert.ok(modal, "the confirm modal opened");
+    findByText(modal.contentEl, "Delete the ciphertext permanently")!.click();
+    await done;
+
+    const plain = "life/dead.md";
+    assert.equal(harness.files.get(plain), "", "the damaged envelope is gone, body empty");
+    assert.equal(harness.files.has(file.path), false, "the .sealed.md file is gone");
+    assert.equal(await plugin.notes.isPrivatePath(plain), false, "no longer a private note");
+    assert.equal(harness.files.has(`${plain}.shadow`), false, "no shadow at the new path");
+    const restarted = await import("../src/storage/sealed-note-store");
+    const store = new (restarted as any).SealedNoteStore(harness.app, ".obsidian/plugins/sealed-note");
+    assert.equal(
+      await store.classify(harness.app.vault.getAbstractFileByPath(plain)),
+      "plain",
+      "discarding survives restart",
+    );
+  } finally {
+    (Modal as any).drive = false;
+  }
+  plugin.onunload();
+});
+
+test("discarding ciphertext strips dead blocks from a plain note and keeps the prose", async () => {
+  const { plugin, harness } = await boot();
+  const { Modal, findByText } = await import("./obsidian-stub");
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  await seedInlineKey(plugin);
+  const path = "Plain/dead-block.md";
+  const src =
+    "# laptop\n\n```encrypted_txt\nsn1.ozC+8fK6iwh3PkYV1meacvUWNWnlCfEaGv33jwWh8XNk6qTId1uk\n```\n\nprose tail\n";
+  harness.files.set(path, src);
+  plugin.unlockService.dekFor = async () => new Uint8Array(32).fill(1);
+
+  (Modal as any).drive = true;
+  try {
+    const done = plugin.discardCiphertext({ path, basename: "dead-block", extension: "md" } as any);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const modal = harness.registered.modals[harness.registered.modals.length - 1];
+    assert.ok(modal, "the confirm modal opened");
+    findByText(modal.contentEl, "Delete the ciphertext permanently")!.click();
+    await done;
+  } finally {
+    (Modal as any).drive = false;
+  }
+
+  const out = harness.files.get(path)!;
+  assert.equal(out.includes("sn1."), false, "the dead ciphertext is gone");
+  assert.equal(out.includes("encrypted_txt"), false, "the fence is gone");
+  assert.ok(out.startsWith("# laptop"), "prose head kept");
+  assert.ok(out.trimEnd().endsWith("prose tail"), "prose tail kept");
+  plugin.onunload();
+});
+
+test("cancelling the discard confirmation leaves the ciphertext byte-for-byte intact", async () => {
+  const { plugin, harness } = await boot();
+  const { Modal, findByText } = await import("./obsidian-stub");
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  await seedInlineKey(plugin);
+  const path = "Plain/cancel-discard.md";
+  const src = "keep\n\n```encrypted_txt\nsn1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n```\n";
+  harness.files.set(path, src);
+  let authCalls = 0;
+  plugin.unlockService.dekFor = async () => {
+    authCalls += 1;
+    return new Uint8Array(32);
+  };
+
+  (Modal as any).drive = true;
+  try {
+    const done = plugin.discardCiphertext({ path, basename: "cancel-discard", extension: "md" } as any);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const modal = harness.registered.modals[harness.registered.modals.length - 1];
+    findByText(modal.contentEl, "Cancel")!.click();
+    await done;
+  } finally {
+    (Modal as any).drive = false;
+  }
+
+  assert.equal(harness.files.get(path), src, "nothing changed on cancel");
+  assert.equal(authCalls, 0, "the credential is demanded only after the user confirms");
+  plugin.onunload();
+});
+
+test("a note without ciphertext refuses the discard with a notice and no auth", async () => {
+  const { plugin, harness } = await boot();
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const path = "Plain/no-cipher.md";
+  harness.files.set(path, "# just prose\n\nnothing encrypted here\n");
+  let authCalls = 0;
+  plugin.unlockService.dekFor = async () => {
+    authCalls += 1;
+    return new Uint8Array(32);
+  };
+
+  await plugin.discardCiphertext({ path, basename: "no-cipher", extension: "md" } as any);
+
+  assert.equal(harness.files.get(path), "# just prose\n\nnothing encrypted here\n", "file untouched");
+  assert.equal(authCalls, 0, "no credential demand for a note with nothing to discard");
+  assert.equal(harness.notices.some((n: string) => /No ciphertext to discard/i.test(n)), true, "notice fired");
+  plugin.onunload();
+});
+
+test("the card's X deletes exactly its own fenced block, addressed by payload", async () => {
+  const { plugin, harness } = await boot();
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const path = "Plain/card-delete.md";
+  const cipherA = "sn1." + "A".repeat(60);
+  const cipherB = "sn1." + "B".repeat(60);
+  harness.files.set(
+    path,
+    `head\n\n\`\`\`encrypted_txt\n${cipherA}\n\`\`\`\n\nmiddle prose\n\n\`\`\`encrypted_txt\n${cipherB}\n\`\`\`\n\ntail\n`,
+  );
+
+  // Delete block A while block B is present: only A's fence leaves the file.
+  const removed = await plugin.removeEncryptedBlock(path, cipherA);
+  assert.equal(removed, true, "the block was found and removed");
+  const out = harness.files.get(path)!;
+  assert.equal(out.includes(cipherA), false, "block A gone");
+  assert.equal(out.includes(cipherB), true, "block B untouched");
+  assert.ok(out.includes("middle prose") && out.includes("head") && out.includes("tail"), "prose intact");
+  assert.equal(out.includes("encrypted_txt"), true, "the surviving fence stays");
+  plugin.onunload();
+});
+
+test("the card's X falls back to the bare payload when the fence is damaged", async () => {
+  const { plugin, harness } = await boot();
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const path = "Plain/card-damaged.md";
+  const payload = "sn1." + "C".repeat(60);
+  // Closing fence backspaced to a single backtick: findFencedBlocks rejects it.
+  harness.files.set(path, `head\n\n\`\`\`encrypted_txt\n${payload}\n\`\`\`\nkeep me\n`);
+
+  const removed = await plugin.removeEncryptedBlock(path, payload);
+  assert.equal(removed, true, "the payload span was removed");
+  const out = harness.files.get(path)!;
+  assert.equal(out.includes(payload), false, "the dead ciphertext is gone");
+  assert.ok(out.includes("keep me"), "the prose after the damaged fence survives");
+  plugin.onunload();
+});
+
+test("the card's X on a stale card (payload gone) changes nothing", async () => {
+  const { plugin, harness } = await boot();
+  const { setLanguage } = await import("../src/i18n");
+  setLanguage("en");
+  const path = "Plain/card-stale.md";
+  const src = "plain note, no blocks\n";
+  harness.files.set(path, src);
+
+  const removed = await plugin.removeEncryptedBlock(path, "sn1." + "D".repeat(60));
+  assert.equal(removed, false, "reports not-found");
+  assert.equal(harness.files.get(path), src, "file byte-for-byte unchanged");
+  assert.equal(harness.notices.some((n: string) => /Block not found/i.test(n)), true, "notice fired");
+  plugin.onunload();
+});
+
 test("unlock pushes plaintext into a stale editor buffer (the no-plaintext-injection bug)", async () => {
   const { plugin, harness } = await boot();
   const { createKeyring } = await import("../src/core/keyring");

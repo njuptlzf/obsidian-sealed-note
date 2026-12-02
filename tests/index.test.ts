@@ -960,6 +960,54 @@ test("guard: a damaged fence keeps the payload locked and the note editable", as
   assert.equal(wipe2.docChanged, false, "the payload cannot be deleted through a damaged opening fence");
 });
 
+test("guard: an unlocked note may delete a ciphertext block whole, not in parts", async () => {
+  const { ciphertextGuard, sealedCipherRanges, setCiphertextGuardUnlockedProbe } = await import(
+    "../src/editor/ciphertext-guard"
+  );
+  const { EditorState, Transaction } = await import("@codemirror/state");
+  const cipher = "sn1." + "E".repeat(60);
+  const doc = `intro line\n\n\`\`\`encrypted_txt\n${cipher}\n\`\`\`\n\noutro line\n`;
+  const fenceStart = doc.indexOf("```encrypted_txt");
+  const state = EditorState.create({ doc, extensions: ciphertextGuard() });
+  const range = sealedCipherRanges(doc)[0]!;
+
+  // No unlock session: whole-block deletion is still refused.
+  setCiphertextGuardUnlockedProbe(() => false);
+  const locked = state.update({
+    changes: { from: range.from, to: range.to },
+    annotations: Transaction.userEvent.of("delete.content"),
+  });
+  assert.equal(locked.docChanged, false, "locked: the block cannot be deleted");
+
+  // Unlocked session: selecting the whole block and deleting it works -
+  // the sanctioned "unlock, then remove" path.
+  setCiphertextGuardUnlockedProbe(() => true);
+  const whole = state.update({
+    changes: { from: range.from, to: range.to },
+    annotations: Transaction.userEvent.of("delete.content"),
+  });
+  assert.equal(whole.docChanged, true, "unlocked: whole-block deletion passes");
+  assert.equal(whole.state.doc.toString().includes(cipher), false, "the payload is gone");
+
+  // A partial overlap would leave damaged ciphertext behind: refused even
+  // while unlocked.
+  const partial = state.update({
+    changes: { from: fenceStart + 25, to: fenceStart + 40 },
+    annotations: Transaction.userEvent.of("delete.content"),
+  });
+  assert.equal(partial.docChanged, false, "unlocked: partial payload damage stays refused");
+
+  // A selection that extends past the block (superset) still removes the
+  // whole range: passes too.
+  const superset = state.update({
+    changes: { from: 0, to: range.to },
+    annotations: Transaction.userEvent.of("delete.content"),
+  });
+  assert.equal(superset.docChanged, true, "unlocked: deleting the block with its surroundings passes");
+
+  setCiphertextGuardUnlockedProbe(null);
+});
+
 /* ------------------------------------------------------------------ */
 /* i18n                                                                */
 /* ------------------------------------------------------------------ */

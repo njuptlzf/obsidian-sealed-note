@@ -1,6 +1,6 @@
 {
   "name": "sealed-note",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "Private notes and inline encrypted blocks for Obsidian, with a vault keyring, TOTP second factor and a recovery key.",
   "main": "main.js",
   "scripts": {
